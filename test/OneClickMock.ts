@@ -126,6 +126,9 @@ export const defaultTokens: TokenInfo[] = [
   },
 ]
 
+/** A scripted status, optionally with `swapDetails` merged last into that one response. */
+export type ScriptedStatus = SwapStatus | { status: SwapStatus; swapDetails: SwapDetails }
+
 /** Per-quote scripting knobs. Applies to the next `POST /v0/quote` (FIFO). */
 export type QuoteScript = {
   depositAddress?: string
@@ -137,10 +140,8 @@ export type QuoteScript = {
   /** Terminal status reached after a deposit is submitted. @default 'SUCCESS' */
   outcome?: SwapStatus
   /** Overrides the whole status sequence (each GET /v0/status consumes one, sticking on the last). */
-  statuses?: SwapStatus[]
+  statuses?: ScriptedStatus[]
   destinationTxHash?: string
-  /** SUCCESS reports no destination-chain or NEAR tx hash; the intent hash stays. */
-  omitSettlementReferences?: boolean
   /**
    * SUCCESS without a swap, with the field values 1Click reported live for a
    * no-payout SUCCESS: no intent or destination hash, `amountOut: null`.
@@ -161,7 +162,7 @@ export type QuoteState = {
   quote: Record<string, unknown>
   script: QuoteScript
   /** Remaining scripted statuses; the last entry repeats forever. */
-  sequence: SwapStatus[]
+  sequence: ScriptedStatus[]
   submittedTxHashes: string[]
 }
 
@@ -181,7 +182,7 @@ export type OneClickMock = {
   /** Queues scripting for the next quote(s), FIFO. */
   script(script: QuoteScript): void
   /** Replaces the remaining status sequence for a deposit address. */
-  setStatuses(depositAddress: string, statuses: SwapStatus[]): void
+  setStatuses(depositAddress: string, statuses: ScriptedStatus[]): void
   /** Returns 500 for the next `n` requests (any endpoint). */
   failNextRequests(n: number): void
   /** All requests received, for wire-level assertions. */
@@ -201,8 +202,9 @@ export async function createOneClickMock(
   let mintCounter = 0
 
   function buildStatusResult(state: QuoteState): StatusResult {
-    const status = state.sequence[0] ?? 'PENDING_DEPOSIT'
+    const entry = state.sequence[0] ?? 'PENDING_DEPOSIT'
     if (state.sequence.length > 1) state.sequence.shift()
+    const status = typeof entry === 'string' ? entry : entry.status
 
     const originTxHashes = state.script.originTxHashes ?? state.submittedTxHashes
     const base: StatusResult = {
@@ -232,12 +234,10 @@ export async function createOneClickMock(
         amountIn: (state.quote.minAmountIn as string) ?? undefined,
         amountOut: (state.quoteRequest.amount as string) ?? undefined,
         intentHashes: [`mock-intent-${state.depositAddress}`],
-        ...(!state.script.omitSettlementReferences && {
-          nearTxHashes: [`mock-near-${state.depositAddress}`],
-          destinationChainTxHashes: [
-            { hash: state.script.destinationTxHash ?? `mock-dest-${state.depositAddress}` },
-          ],
-        }),
+        nearTxHashes: [`mock-near-${state.depositAddress}`],
+        destinationChainTxHashes: [
+          { hash: state.script.destinationTxHash ?? `mock-dest-${state.depositAddress}` },
+        ],
       }
     }
     if (status === 'REFUNDED' || status === 'FAILED') {
@@ -254,6 +254,7 @@ export async function createOneClickMock(
     }
     if (state.script.swapDetails)
       base.swapDetails = { ...base.swapDetails, ...state.script.swapDetails }
+    if (typeof entry !== 'string') base.swapDetails = { ...base.swapDetails, ...entry.swapDetails }
     return base
   }
 

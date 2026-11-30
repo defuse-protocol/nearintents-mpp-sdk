@@ -110,9 +110,11 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 - `GET /v0/status/{depositAddress}` → terminal: `SUCCESS | FAILED | REFUNDED |
   INCOMPLETE_DEPOSIT`. Match `payload.hash` against
   `swapDetails.originChainTxHashes` (status-observation is the v1 deposit
-  confirmation — no per-chain RPC). `SUCCESS` alone does not prove a swap: a
-  no-payout `SUCCESS` has `amountOut: null` and no `intentHashes`; both are
-  required before a receipt (otherwise `payment-insufficient`). Receipt
+  confirmation — no per-chain RPC). `SUCCESS` alone does not prove a swap:
+  a receipt needs `amountOut` and a non-empty `intentHashes[0]`. Only the
+  exact no-payout signature (`amountOut: null`, no intent hash, no destination
+  hash) is final (`payment-insufficient`, deposit spent, hash consumed); any
+  other evidence-less `SUCCESS` is a retryable 503 that consumes nothing. Receipt
   `reference` = `destinationChainTxHashes[0]`, else `intentHashes[0]`; never
   `nearTxHashes`, which can hold a bridge mint of unrelated dust.
 - Wire uses CAIP-19; 1Click uses `nep141:…` asset ids. Mapping is token-list

@@ -227,10 +227,12 @@ primitives from the spec's examples.
 
 ### Deviations from draft-01 (pending a spec update)
 
-- A `SUCCESS` status without swap evidence (an output amount and at least one
-  intent hash) is refused with `payment-insufficient`: 1Click can report
-  `SUCCESS` for a deposit it never swapped. The deposit is spent and its hash
-  consumed, since a retry can never succeed.
+- A `SUCCESS` status needs swap evidence (an output amount and a non-empty
+  intent hash), because 1Click can report `SUCCESS` for a deposit it never
+  swapped. With no output amount, no intent hash and no destination hash, the
+  deposit can never pay: the credential is refused with `payment-insufficient`,
+  and the deposit is spent and its hash consumed. Any other `SUCCESS` without
+  full evidence answers 503, and the same credential can be presented again.
 - The receipt `reference` is the destination-chain transaction hash, or the
   NEAR intent hash when 1Click reports none.
 

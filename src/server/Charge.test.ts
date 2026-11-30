@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { createOneClickMock, type OneClickMock } from '../../test/OneClickMock.js'
 import { charge as clientCharge } from '../client/Charge.js'
+import type { SwapDetails } from '../internal/OneClick.js'
 import type * as Types from '../Types.js'
 import { charge } from './Charge.js'
 
@@ -16,6 +17,8 @@ const NEAR_USDC =
 const HASH = '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a'
 /** The mock's first deposit address for an eip155 origin. */
 const DEPOSIT_1 = '0x0000000000000000000000000000000000000001'
+/** A response deadline later than the requested one, as 1Click returns. */
+const laterDeadline = () => new Date(Date.now() + 3 * 24 * 3_600_000).toISOString()
 
 let mock: OneClickMock
 
@@ -65,7 +68,11 @@ async function pay(handler: Handler, challenge: Awaited<ReturnType<typeof get402
 async function problemOf(result: Awaited<ReturnType<Handler>>) {
   expect(result.status).toBe(402)
   if (result.status !== 402) throw new Error('unreachable')
-  const body = (await result.challenge.clone().json()) as { type: string; status: number }
+  const body = (await result.challenge.clone().json()) as {
+    type: string
+    status: number
+    detail?: string
+  }
   return { body, response: result.challenge }
 }
 
@@ -115,6 +122,7 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
 
   test('quote cache: repeated 402s reuse one wet quote (same deposit address)', async () => {
     const { handler } = await setup()
+    mock.script({ deadline: laterDeadline() })
     const first = await get402(handler)
     const second = await get402(handler)
     expect((second.request as Types.ChargeRequest).recipient).toBe(
@@ -127,7 +135,7 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
       const { handler } = await setup()
-      mock.script({ deadline: new Date(Date.now() + 3 * 24 * 3_600_000).toISOString() })
+      mock.script({ deadline: laterDeadline() })
       const first = await get402(handler)
 
       vi.setSystemTime(Date.now() + 3 * 3_600_000)
@@ -136,6 +144,25 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
         (first.request as Types.ChargeRequest).recipient,
       )
       expect(mock.requests.filter((r) => r.path === '/v0/quote')).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('a quote is not reused once less than half the deadline buffer is left', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const { handler } = await setup()
+      mock.script({ deadline: laterDeadline() })
+      const first = await get402(handler)
+
+      // Defaults: 300 s expires window, 900 s buffer, so the requested deadline
+      // is 1200 s out; at 500 s only 400 s would remain past a new expires.
+      vi.setSystemTime(Date.now() + 500_000)
+      const second = await get402(handler)
+      expect((second.request as Types.ChargeRequest).recipient).not.toBe(
+        (first.request as Types.ChargeRequest).recipient,
+      )
     } finally {
       vi.useRealTimers()
     }
@@ -485,33 +512,62 @@ describe('deposit confirmation (spec §Verification step 3)', () => {
   })
 
   // Deviation from draft-01 (README): SUCCESS needs swap evidence.
-  test.each<[string, { intentHashes?: string[] }]>([
-    ['as reported live (no intent or destination hash)', {}],
-    ['with an intent hash but no output amount', { intentHashes: ['mock-intent-hash'] }],
+  test('a SUCCESS with the no-payout signature answers payment-insufficient and spends the deposit', async () => {
+    const { handler, store } = await setup()
+    mock.script({ noSwap: true })
+    const challenge = await get402(handler)
+    const recipient = (challenge.request as Types.ChargeRequest).recipient
+
+    const { body } = await problemOf(await pay(handler, challenge, HASH))
+    expect(body.type).toBe('https://paymentauth.org/problems/payment-insufficient')
+    expect(body.detail).toContain('deposit of 10')
+    expect(body.detail).toContain('was not swapped')
+    expect(body.detail).toContain('was not refunded automatically')
+    expect(body.detail).toContain('do not send more funds to this address')
+    expect(await store.get(`nearintents-mpp-sdk:hash:eip155:42161:${HASH.slice(2)}`)).toEqual({
+      state: 'consumed',
+    })
+    const deposit = (await store.get(`nearintents-mpp-sdk:deposit:${recipient}`)) as {
+      state?: string
+    } | null
+    expect(deposit?.state).toBe('settled')
+  })
+
+  test.each<[string, SwapDetails]>([
+    ['an output amount but no intent hash', { intentHashes: [] }],
+    ['an intent hash but no output amount', { amountOut: null, destinationChainTxHashes: [] }],
+    ['an empty intent hash', { intentHashes: [''] }],
+    ['a destination hash only', { amountOut: null, intentHashes: [] }],
   ])(
-    'a SUCCESS without a swap, %s, answers payment-insufficient and spends the deposit',
+    'a SUCCESS with %s is retried, not refused: 503, then the same credential gets 200',
     async (_, swapDetails) => {
       const { handler, store } = await setup()
-      mock.script({ noSwap: true, swapDetails })
+      mock.script({ statuses: [{ status: 'SUCCESS', swapDetails }, 'SUCCESS'] })
       const challenge = await get402(handler)
       const recipient = (challenge.request as Types.ChargeRequest).recipient
+      const authorization = await credentialFor(challenge, HASH)
 
-      const { body } = await problemOf(await pay(handler, challenge, HASH))
-      expect(body.type).toBe('https://paymentauth.org/problems/payment-insufficient')
-      expect(await store.get(`nearintents-mpp-sdk:hash:eip155:42161:${HASH.slice(2)}`)).toEqual({
-        state: 'consumed',
-      })
+      const first = await handler(new Request(URL_, { headers: { authorization } }))
+      expect(first.status).toBe(402)
+      if (first.status !== 402) throw new Error('unreachable')
+      expect(first.challenge.status).toBe(503)
+      expect(await store.get(`nearintents-mpp-sdk:hash:eip155:42161:${HASH.slice(2)}`)).toBeNull()
       const deposit = (await store.get(`nearintents-mpp-sdk:deposit:${recipient}`)) as {
         state?: string
       } | null
-      expect(deposit?.state).toBe('settled')
+      expect(deposit?.state).toBe('active')
+
+      const retry = await handler(new Request(URL_, { headers: { authorization } }))
+      expect(retry.status).toBe(200)
     },
   )
 
   // Deviation from draft-01 (README): the reference may be the NEAR intent hash.
   test('a SUCCESS with no destination hash answers 200 with the intent hash as reference', async () => {
     const { handler } = await setup()
-    mock.script({ omitSettlementReferences: true })
+    mock.script({
+      swapDetails: { destinationChainTxHashes: [], nearTxHashes: ['mock-near-hash'] },
+    })
     const challenge = await get402(handler)
     const recipient = (challenge.request as Types.ChargeRequest).recipient
 
@@ -627,6 +683,7 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
 
   test('a deposit interrupted by a 1Click outage is re-presented, not paid again', async () => {
     const { handler } = await setup({ settlementTimeout: 0.2, pollInterval: 20 })
+    mock.script({ deadline: laterDeadline() })
     const { client, deposits } = payingClient(handler, () => mock.failNextRequests(1000))
 
     expect((await client.fetch(URL_)).status).toBe(503)

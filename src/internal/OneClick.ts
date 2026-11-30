@@ -540,8 +540,24 @@ export function destinationTxHash(result: StatusResult): string | undefined {
  * intent hashes.
  */
 export function swapped(result: StatusResult): boolean {
+  const intentHash = result.swapDetails?.intentHashes?.[0]
+  return (
+    result.swapDetails?.amountOut != null && typeof intentHash === 'string' && intentHash !== ''
+  )
+}
+
+/**
+ * Whether a `SUCCESS` status matches the no-payout signature 1Click reports
+ * when no swap will ever happen: no output amount, no intent hash and no
+ * destination hash. Any other evidence-less `SUCCESS` may still be filling in.
+ */
+export function noPayout(result: StatusResult): boolean {
   const details = result.swapDetails
-  return details?.amountOut != null && (details.intentHashes?.length ?? 0) > 0
+  return (
+    details?.amountOut == null &&
+    !details?.intentHashes?.length &&
+    !details?.destinationChainTxHashes?.length
+  )
 }
 
 /** The receipt `reference`: the destination-chain delivery tx hash, else the NEAR intent hash. */
