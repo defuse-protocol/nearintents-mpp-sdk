@@ -172,7 +172,9 @@ export function charge(parameters: charge.Parameters) {
         deposit.state === 'active' &&
         deposit.identity === identity &&
         deposit.issueUntil !== undefined &&
-        Date.parse(deposit.issueUntil) > Date.now() + expiresWindowMs
+        // A reused quote keeps at least half the buffer between a new
+        // challenge's expires and the deadline.
+        Date.parse(deposit.issueUntil) > Date.now() + expiresWindowMs + quoteDeadlineBufferMs / 2
       ) {
         emit({ type: 'quote.reused', depositAddress: deposit.request.recipient })
         return deposit.request
@@ -465,13 +467,20 @@ export function charge(parameters: charge.Parameters) {
 
         if (status.status === 'SUCCESS') {
           const reference = OneClick.settlementReference(status)
-          // A SUCCESS without a swap paid the merchant nothing, and the
-          // deposit can never pay: spend it and refuse the credential.
           if (!reference || !OneClick.swapped(status)) {
+            // Partial evidence may still be filling in: leave the deposit and
+            // the hash untouched so the same credential can be re-presented.
+            if (!OneClick.noPayout(status))
+              throw new SettlementUnavailableError({
+                reason: 'the backend reported SUCCESS before its swap details',
+              })
+            // A no-payout SUCCESS paid the merchant nothing, and the deposit
+            // can never pay: spend it and refuse the credential.
             await retireDeposit(recipient, deposit.identity)
             hashOutcome = 'consume'
+            const deposited = status.swapDetails?.depositedAmount
             throw new Errors.PaymentInsufficientError({
-              reason: 'the backend reported SUCCESS without performing a swap',
+              reason: `the deposit${deposited ? ` of ${deposited}` : ''} at ${recipient} was not swapped and was not refunded automatically; do not send more funds to this address`,
             })
           }
           const receipt = Types.toReceipt({
