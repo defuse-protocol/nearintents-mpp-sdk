@@ -122,7 +122,6 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
 
   test('quote cache: repeated 402s reuse one wet quote (same deposit address)', async () => {
     const { handler } = await setup()
-    mock.script({ deadline: laterDeadline() })
     const first = await get402(handler)
     const second = await get402(handler)
     expect((second.request as Types.ChargeRequest).recipient).toBe(
@@ -153,7 +152,6 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
       const { handler } = await setup()
-      mock.script({ deadline: laterDeadline() })
       const first = await get402(handler)
 
       // Defaults: 300 s expires window, 900 s buffer, so the requested deadline
@@ -683,7 +681,6 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
 
   test('a deposit interrupted by a 1Click outage is re-presented, not paid again', async () => {
     const { handler } = await setup({ settlementTimeout: 0.2, pollInterval: 20 })
-    mock.script({ deadline: laterDeadline() })
     const { client, deposits } = payingClient(handler, () => mock.failNextRequests(1000))
 
     expect((await client.fetch(URL_)).status).toBe(503)

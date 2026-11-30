@@ -15,6 +15,9 @@ const evmBlockchains = new Set(
     .map(([, blockchain]) => blockchain),
 )
 
+/** Live 1Click answers with a deadline about 3 days out, whatever deadline was requested. */
+const defaultDeadlineMs = 3 * 24 * 60 * 60 * 1000
+
 /**
  * In-process mock of the 1Click Swap API (quote / deposit-submit / status /
  * tokens) with scriptable terminal outcomes. Tests are mock-only by design —
@@ -135,6 +138,7 @@ export type QuoteScript = {
   depositMemo?: string
   amountIn?: string
   minAmountIn?: string
+  /** Response deadline. @default about 3 days out, later than any requested one, as live 1Click answers. */
   deadline?: string
   timeEstimate?: number
   /** Terminal status reached after a deposit is submitted. @default 'SUCCESS' */
@@ -321,8 +325,9 @@ export async function createOneClickMock(
           amountOutFormatted: amountOut.toString(),
           amountOutUsd: '0',
           minAmountOut: amountOut.toString(),
-          deadline: script.deadline ?? new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-          timeWhenInactive: script.deadline ?? new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+          deadline: script.deadline ?? new Date(Date.now() + defaultDeadlineMs).toISOString(),
+          timeWhenInactive:
+            script.deadline ?? new Date(Date.now() + defaultDeadlineMs).toISOString(),
           timeEstimate: script.timeEstimate ?? 120,
         }
 
