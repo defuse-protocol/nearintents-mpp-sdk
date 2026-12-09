@@ -54,8 +54,10 @@ const method = charge({
 
 // While a deposit is still settling the server answers 503 or 504. resume()
 // presents the same credential again; asking for the resource anew instead
-// would start a second purchase at a second deposit address.
-const send = resume()
+// would start a second purchase at a second deposit address. 120 attempts is
+// about 100 minutes at the server's 45-second hold: long enough for a Bitcoin
+// deposit to be observed.
+const send = resume(fetch, { attempts: 120 })
 const mppx = Mppx.create({ fetch: send, methods: [method], polyfill: false })
 
 const paymentRequired = await fetch(url)
@@ -65,6 +67,14 @@ if (paymentRequired.status !== 402) {
 }
 const challenge = Challenge.fromResponse(paymentRequired)
 const request = challenge.request as Types.ChargeRequest
+// The checks the client method makes before it pays (asset, network, amount
+// cap) also guard a deposit sent by hand: no address is shown if they fail.
+if (!method.canHandleChallenge?.({ challenge } as never)) {
+  console.error(
+    `Refusing: ${request.amount} of ${request.currency} is outside this client's payment policy.`,
+  )
+  process.exit(1)
+}
 console.log('402 challenge:')
 console.log(`  send      ${request.amount} base units of`)
 console.log(`            ${request.currency}`)
@@ -86,10 +96,11 @@ if (!walletClient) {
 
 console.log(`Paying for ${url} …`)
 let response = paymentRequired
+let authorization = ''
 // One more round only for a hash presented after `expires`: the server then
 // answers payment-expired with the same address under a fresh `expires`.
 for (let round = 0; round < 2; round++) {
-  const authorization = hash
+  authorization = hash
     ? // A deposit that was already sent is presented as is: mppx's client
       // refuses to build a credential once `expires` has passed.
       Credential.serialize(
@@ -106,6 +117,12 @@ for (let round = 0; round < 2; round++) {
 
 console.log(`HTTP ${response.status}`)
 console.log(await response.text())
+if (response.status >= 500) {
+  // A new run would be given a new deposit address: this credential is the
+  // only way to redeem the deposit that was made.
+  console.log('Still settling. Present the same credential again later:')
+  console.log(`  curl -H 'Authorization: ${authorization}' '${url}'`)
+}
 if (response.ok) {
   const receipt = Receipt.fromResponse(response) as Types.NearIntentsReceipt
   console.log('Payment-Receipt:')

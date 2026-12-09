@@ -310,6 +310,16 @@ describe('402 → deposit → credential → 200 + receipt (success path)', () =
     expect((await pay(handler, first, HASH)).status).toBe(200)
   })
 
+  test('a price set on the route is refused, not silently ignored', async () => {
+    const { handler, mppx } = await setup()
+    const { depositDeadline: _, ...methodDetails } = requestOf(await get402(handler)).methodDetails
+    const priced = mppx.charge({
+      methodDetails: { ...methodDetails, amountOut: '2000000' },
+    } as never)
+    await expect(priced(new Request(URL_))).rejects.toThrow(/one charge\(\) per price/)
+    expect(quotesMinted()).toBe(1)
+  })
+
   test('per-request refund resolver fails closed when payer context is missing', async () => {
     const { handler } = await setup({ refundTo: () => '' })
     await expect(handler(new Request(URL_))).rejects.toThrow(/must know the payer refund address/)
@@ -412,7 +422,8 @@ describe('non-success terminals → 402 with mapped problem type + fresh-challen
 
 describe('INCOMPLETE_DEPOSIT is not final (1Click accepts a top-up until the deposit deadline)', () => {
   test('payment-insufficient without settling the deposit or consuming the hash; the top-up redeems', async () => {
-    const { handler, store } = await setup()
+    const events: charge.Event[] = []
+    const { handler, store } = await setup({ onEvent: (event) => events.push(event) })
     mock.script({ outcome: 'INCOMPLETE_DEPOSIT' })
     const challenge = await get402(handler)
 
@@ -420,6 +431,11 @@ describe('INCOMPLETE_DEPOSIT is not final (1Click accepts a top-up until the dep
     expect(body.type).toBe(problem('payment-insufficient'))
     expect(await store.get(settledMarker(DEPOSIT_1))).toBeNull()
     expect(await store.get(hashMarker(HASH))).toBeNull()
+    // Reported as a suspension: the outcome is not final yet.
+    expect(events.some((event) => event.type === 'settlement.terminal')).toBe(false)
+    expect(events.find((event) => event.type === 'settlement.suspended')).toMatchObject({
+      reason: 'incomplete',
+    })
 
     // The payer tops up the same address; 1Click completes the swap.
     mock.setStatuses(DEPOSIT_1, ['PROCESSING', 'SUCCESS'])
@@ -887,6 +903,67 @@ describe("adversarial: an echoed challenge must be this route's own", () => {
     expect(statusCalls()).toBe(0)
   })
 
+  test('where there is no process.env the realm is read from Deno.env, as mppx reads it', async () => {
+    mock = await createOneClickMock()
+    const scope = globalThis as { process?: unknown; Deno?: unknown }
+    const realProcess = scope.process
+    let handler: Handler
+    try {
+      // Seen by user-land code only, and nothing is awaited while it is in place.
+      scope.process = undefined
+      scope.Deno = {
+        env: {
+          get: (name: string) => (name === 'MPP_REALM' ? 'from-deno.example.com' : undefined),
+        },
+      }
+      handler = server().handler
+    } finally {
+      scope.process = realProcess
+      delete scope.Deno
+    }
+    const challenge = await get402(handler)
+    expect(challenge.realm).toBe('from-deno.example.com')
+    expect((await pay(handler, challenge, HASH)).status).toBe(200)
+  })
+
+  describe('a refusal tells the merchant why', () => {
+    const refusals = (events: charge.Event[]) =>
+      events.flatMap((event) => (event.type === 'credential.refused' ? [event.reason] : []))
+
+    test('a realm given to Mppx.create() but not to charge() shows on the first payment', async () => {
+      mock = await createOneClickMock()
+      const events: charge.Event[] = []
+      const { handler } = server(
+        { onEvent: (event) => events.push(event) },
+        { realm: 'shop.example.com' },
+      )
+      await expectRefused(await pay(handler, await get402(handler), HASH))
+      expect(refusals(events)).toEqual(['realm'])
+    })
+
+    test('every reason is reported', async () => {
+      const events: charge.Event[] = []
+      const { handler } = await setup({ onEvent: (event) => events.push(event) })
+      const challenge = await get402(handler)
+      const request = requestOf(challenge)
+      const { depositDeadline: _, ...methodDetails } = request.methodDetails
+
+      await present(handler, signed(challenge, 'x'.repeat(40)), HASH)
+      await present(handler, signed({ ...challenge, request: { ...request, amount: '1' } }), HASH)
+      await present(
+        handler,
+        signed({ ...challenge, request: { ...request, externalId: 'another-route' } }),
+        HASH,
+      )
+      await present(handler, signed({ ...challenge, request: { ...request, methodDetails } }), HASH)
+      expect((await pay(handler, challenge, HASH)).status).toBe(200)
+      await present(handler, challenge, HASH)
+
+      // An authentic challenge for other quote terms (amount) is this route's own: it is not refused for its terms.
+      expect(refusals(events)).toEqual(['signature', 'terms', 'deadline', 'settled'])
+    })
+  })
+
   test('two nearintents offers in one Mppx: each credential reaches its own offer', async () => {
     mock = await createOneClickMock()
     const store = Store.memory()
@@ -993,7 +1070,8 @@ describe('adversarial: the deposit address is private and settles once', () => {
       tryClaim: (key: string, expires: number, owner?: string) =>
         key.includes(':claim:') ? true : memory.tryClaim!(key, expires, owner),
     } as Store.AtomicStore
-    const { handler } = server({ store: lapsed })
+    const events: charge.Event[] = []
+    const { handler } = server({ store: lapsed, onEvent: (event) => events.push(event) })
     const challenge = await get402(handler)
     for (const hash of hashes) mock.deposit(DEPOSIT_1, hash)
 
@@ -1001,6 +1079,8 @@ describe('adversarial: the deposit address is private and settles once', () => {
     expect(results.filter((result) => result.status === 200)).toHaveLength(1)
     // All five polled to SUCCESS; four lost the transition and are told it is final.
     expect(mock.requests.filter((r) => r.path === '/v0/deposit/submit')).toHaveLength(5)
+    // The merchant sees one sale: only the request that settles reports the outcome.
+    expect(events.filter((event) => event.type === 'settlement.terminal')).toHaveLength(1)
     for (const result of results.filter((result) => result.status !== 200))
       expect((await problemOf(result)).body.type).toBe(problem('invalid-challenge'))
   })

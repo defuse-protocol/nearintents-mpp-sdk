@@ -90,6 +90,10 @@ export function charge(parameters: charge.Parameters = {}) {
       const hash = await (() => {
         if (context?.hash) return context.hash
         const pay = async () => {
+          // A deposit that arrives after the deadline 1Click enforces is
+          // refunded, not swapped, whatever `expires` a re-issued challenge has.
+          if (request.methodDetails.depositDeadline)
+            Expires.assert(request.methodDetails.depositDeadline, challenge.id)
           if (parameters.sendDeposit) return parameters.sendDeposit({ challenge, request })
           if (walletClient) return broadcastEvmDeposit(walletClient, request)
           throw new Error(
@@ -383,14 +387,16 @@ class DepositUnconfirmedError extends Error {
  * this, the caller sees the 5xx, and a new `mppx.fetch()` for the resource
  * starts a new purchase at a new deposit address: the payer pays twice.
  * Size `attempts` to the origin chain: each attempt can be held for the
- * server's `settlementTimeout` before the wait.
+ * server's `settlementTimeout` before the wait. Aborting the request's
+ * `signal` ends a wait at once.
  */
 export function resume(
   fetch: typeof globalThis.fetch = globalThis.fetch,
   options: resume.Options = {},
 ): typeof globalThis.fetch {
-  const { attempts = 10, delayMs = 5_000 } = options
+  const { attempts = 10, delayMs = 5_000, maxDelayMs = 60_000 } = options
   return async (input, init) => {
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     const headers = new Headers(input instanceof Request ? input.headers : undefined)
     for (const [name, value] of new Headers(init?.headers)) headers.set(name, value)
     const paid =
@@ -401,11 +407,25 @@ export function resume(
       if (!paid || response.status < 500 || attempt >= attempts) return response
       const retryAfter = Number(response.headers.get('retry-after'))
       await response.body?.cancel().catch(() => undefined)
-      await new Promise((resolve) =>
-        setTimeout(resolve, retryAfter > 0 ? retryAfter * 1000 : delayMs),
-      )
+      await wait(Math.min(retryAfter > 0 ? retryAfter * 1000 : delayMs, maxDelayMs), signal)
     }
   }
+}
+
+/** Resolves after `ms`, or rejects with the signal's reason as soon as it aborts. */
+function wait(ms: number, signal: AbortSignal | null | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    const abort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', abort, { once: true })
+  })
 }
 
 export declare namespace resume {
@@ -414,5 +434,7 @@ export declare namespace resume {
     attempts?: number | undefined
     /** Wait between attempts when the response has no `Retry-After`, in milliseconds. @default 5000 */
     delayMs?: number | undefined
+    /** Longest wait between attempts, whatever `Retry-After` asks, in milliseconds. @default 60000 */
+    maxDelayMs?: number | undefined
   }
 }

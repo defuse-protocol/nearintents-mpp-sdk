@@ -27,8 +27,22 @@ const realmVariables = [
   'WEBSITE_HOSTNAME',
 ]
 
+/** Reads an environment variable the way mppx does (`internal/env.js`), so both resolve the same key and realm. */
 function env(name: string): string | undefined {
-  return globalThis.process?.env?.[name] || undefined
+  try {
+    const processEnv = globalThis.process?.env
+    if (processEnv) return processEnv[name] || undefined
+  } catch {
+    // No process.env on this runtime.
+  }
+  try {
+    const deno = (globalThis as { Deno?: { env?: { get?: (name: string) => string | undefined } } })
+      .Deno
+    if (deno?.env?.get) return deno.env.get(name) || undefined
+  } catch {
+    // No permission to read the environment.
+  }
+  return undefined
 }
 
 /**
@@ -270,13 +284,18 @@ export function charge(parameters: charge.Parameters) {
     challenge: Challenge.Challenge,
     capturedRequest: Method.CapturedRequest | undefined,
   ): Promise<Types.ChargeRequest | undefined> {
-    if (challenge.method !== Methods.charge.name || challenge.intent !== Methods.charge.intent)
+    // A refusal is silent for the payer's client; the merchant sees why.
+    const refuse = (reason: charge.Refusal) => {
+      emit({ type: 'credential.refused', challengeId: challenge.id, reason })
       return undefined
-    if (!Challenge.verify(challenge, { secretKey })) return undefined
+    }
+    if (challenge.method !== Methods.charge.name || challenge.intent !== Methods.charge.intent)
+      return refuse('method')
+    if (!Challenge.verify(challenge, { secretKey })) return refuse('signature')
     const realm = servingRealm(capturedRequest)
-    if (realm !== undefined && challenge.realm !== realm) return undefined
+    if (realm !== undefined && challenge.realm !== realm) return refuse('realm')
     const parsed = Methods.charge.schema.request.safeParse(challenge.request)
-    if (!parsed.success) return undefined
+    if (!parsed.success) return refuse('terms')
     const { currency, methodDetails, recipient } = parsed.data
     if (
       currency !== originAsset ||
@@ -288,12 +307,12 @@ export function charge(parameters: charge.Parameters) {
       methodDetails.slippageTolerance !== slippageTolerance ||
       (typeof refundToOption === 'string' && methodDetails.refundTo !== refundToOption)
     )
-      return undefined
+      return refuse('terms')
     // An absolute bound signed into the request: mppx stamps a fresh `expires`
     // on every retry challenge, so a bound derived from it would never end.
     // The placeholder below has no deposit deadline, so it is never redeemable.
-    if (!(redeemUntil(methodDetails) > Date.now())) return undefined
-    if (await store.get(settledKey(recipient))) return undefined
+    if (!(redeemUntil(methodDetails) > Date.now())) return refuse('deadline')
+    if (await store.get(settledKey(recipient))) return refuse('settled')
     return parsed.data
   }
 
@@ -336,7 +355,15 @@ export function charge(parameters: charge.Parameters) {
       }
     },
 
-    async request({ capturedRequest, credential, expires }) {
+    async request({ capturedRequest, credential, expires, request }) {
+      // One charge() per price: a price set on the route would be ignored.
+      const routeAmountOut = (request.methodDetails as Partial<Types.MethodDetails> | undefined)
+        ?.amountOut
+      if (routeAmountOut !== amountOut)
+        throw new Error(
+          `nearintents-mpp-sdk: a route-level methodDetails.amountOut (${routeAmountOut}) is not supported; create one charge() per price.`,
+        )
+
       // Credential-bearing request: the route request is the echoed one, or
       // nothing. Never mint here (`expires` is the echoed value on this path,
       // not the one mppx stamps on the retry challenge) and never return
@@ -437,19 +464,17 @@ export function charge(parameters: charge.Parameters) {
             '1Click reported SUCCESS before its swap details',
           )
 
-        emit({
-          type: 'settlement.terminal',
-          depositAddress: recipient,
-          originTxHash: hash,
-          status: status.status,
-          swapped,
-          ...(reference !== undefined && { destinationTxHash: reference }),
-        })
-
         // 1Click still accepts a top-up before the deposit deadline: the
         // deposit stays presentable and the hash is not consumed.
-        if (status.status === 'INCOMPLETE_DEPOSIT')
+        if (status.status === 'INCOMPLETE_DEPOSIT') {
+          emit({
+            type: 'settlement.suspended',
+            depositAddress: recipient,
+            originTxHash: hash,
+            reason: 'incomplete',
+          })
           throw OneClick.terminalError(status) ?? new Errors.PaymentInsufficientError()
+        }
 
         // Settlement is the atomic transition: of all credentials for this
         // deposit address, only the one that records it gets the outcome.
@@ -459,6 +484,15 @@ export function charge(parameters: charge.Parameters) {
           throw new Errors.CredentialReplayedError({
             reason: 'this deposit address is already settled',
           })
+        // Reported by the request that settles the deposit, and only by it.
+        emit({
+          type: 'settlement.terminal',
+          depositAddress: recipient,
+          originTxHash: hash,
+          status: status.status,
+          swapped,
+          ...(reference !== undefined && { destinationTxHash: reference }),
+        })
         try {
           await Store.tryClaim(store, hashKey(hash), markerUntil)
         } catch {
@@ -576,8 +610,21 @@ export declare namespace charge {
         type: 'settlement.suspended'
         depositAddress: string
         originTxHash: string
-        /** The credential was NOT consumed; the client presents it again later. */
-        reason: 'unavailable' | 'timeout'
+        /**
+         * The credential was NOT consumed; the client presents it again later
+         * (`incomplete`: after topping up the deposit).
+         */
+        reason: 'unavailable' | 'timeout' | 'incomplete'
+      }
+    | {
+        type: 'credential.refused'
+        challengeId: string
+        /**
+         * Why the echoed challenge is not redeemable here. `signature`, `realm`
+         * or `terms` on every payment means `charge()` is configured
+         * differently from `Mppx.create()` or from the route that issued it.
+         */
+        reason: Refusal
       }
     | {
         type: 'receipt.issued'
@@ -586,6 +633,8 @@ export declare namespace charge {
         originTxHash: string
         reference: string
       }
+
+  type Refusal = 'method' | 'signature' | 'realm' | 'terms' | 'deadline' | 'settled'
 
   type Defaults = Types.ChargeRequest
 

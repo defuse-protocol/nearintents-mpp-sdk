@@ -82,7 +82,8 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    test fixtures **through these APIs**, never by hand-encoding.
 7. **Client-side spec MUSTs are assertions, not docs:** verify
    `amount`/`currency`/`recipient`/`originNetwork` and the destination leg
-   before paying; refuse past `expires`; payment policy config (allowed origin
+   before paying; refuse past `expires` and past `methodDetails.depositDeadline`;
+   payment policy config (allowed origin
    networks/assets, `maxAmountIn` cap); `source` as `did:pkh`.
 8. **Post-terminal 402 nuance:** mppx computes the retry challenge BEFORE
    `verify` runs, so the 402 returned immediately after a non-success terminal

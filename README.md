@@ -63,7 +63,10 @@ purchase that answered 503 or 504.** While a deposit is still settling the
 server answers 503 or 504 and consumes nothing. A new `mppx.fetch()` for the
 resource is a new purchase: it is given a new deposit address and pays a
 second time. `resume()` sends the same credential again until the answer is
-final (`attempts` and `delayMs` bound it; size them to the origin chain).
+final (`attempts`, `delayMs` and `maxDelayMs` bound it; size `attempts` to the
+origin chain: the default of 10 is about 8 minutes, a Bitcoin deposit needs
+about 100). Aborting the request's `signal` ends it at once. If it gives up,
+keep the credential: it is the only way to redeem that deposit.
 
 Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. To
 present the hash of a deposit you sent yourself, keep the 402 you paid and
@@ -188,8 +191,9 @@ invocation, then polls a separately funded deposit in a second invocation.
   `MPP_SECRET_KEY` (and `MPP_REALM`) from the environment by default. If you
   pass `secretKey` or `realm` to `Mppx.create()`, pass the same value to
   `nearintents.charge()`: with a different key or realm every credential is
-  refused after the payer has paid. `secretKey` accepts an array while a key
-  is being rotated.
+  refused after the payer has paid. Such a mismatch shows on the first payment
+  as a `credential.refused` event with reason `signature` or `realm`.
+  `secretKey` accepts an array while a key is being rotated.
 - **Per-origin expiry.** Size the mppx route `expires` to the origin chain:
   minutes for fast chains, 45–60 minutes for Bitcoin. The example server
   creates the route handler per request so the absolute mppx `expires`
@@ -254,7 +258,8 @@ layers:
 const method = nearintents.charge({
   // in-flight settlement progress (structured events → your logger):
   // quote.minted / deposit.submitted / settlement.status /
-  // settlement.terminal / settlement.suspended / receipt.issued
+  // settlement.terminal / settlement.suspended / receipt.issued /
+  // credential.refused
   onEvent: (event) => logger.info(event),
   /* … */
 })
@@ -265,10 +270,13 @@ mppx.on('payment.success', ({ receipt }) => logger.info(receipt))
 mppx.on('payment.failed', ({ error }) => logger.warn(error.type, error.message))
 ```
 
-`settlement.suspended` (backend unavailable / settlement timeout) means the
-credential was **not** consumed and the client will re-present it.
-`settlement.terminal` carries `swapped`: on a `SUCCESS` with `swapped: false`
-1Click kept the deposit without paying the merchant, and no receipt is issued.
+`settlement.suspended` (backend unavailable, settlement timeout, or a deposit
+that is still incomplete) means the credential was **not** consumed and the
+client will re-present it. `settlement.terminal` is reported once per deposit,
+by the request that settles it, and carries `swapped`: on a `SUCCESS` with
+`swapped: false` 1Click kept the deposit without paying the merchant, and no
+receipt is issued. `credential.refused` says why an echoed challenge was not
+accepted (`signature`, `realm`, `terms`, `deadline`, `settled`).
 `quote.minted` reports the 1Click asset ids the configured assets resolved to.
 The
 example and demo servers wire `onEvent` to the console, so `pnpm

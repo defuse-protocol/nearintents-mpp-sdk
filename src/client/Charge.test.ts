@@ -73,6 +73,24 @@ describe('createCredential with context.hash (bring-your-own-broadcast)', () => 
     await expect(createCredential(method, challenge, { hash: HASH })).rejects.toThrow(/expired/i)
   })
 
+  test('refuses to broadcast after the deposit deadline; a deposit already sent is still presented', async () => {
+    const request = {
+      ...arbitrumUsdcRequest,
+      methodDetails: {
+        ...arbitrumUsdcRequest.methodDetails,
+        depositDeadline: new Date(Date.now() - 1000).toISOString(),
+      },
+    }
+    // A re-issued challenge: `expires` is fresh, the deadline 1Click enforces is not.
+    const challenge = makeChallenge(request)
+    const sendDeposit = vi.fn(async () => HASH)
+    await expect(createCredential(charge({ sendDeposit }), challenge)).rejects.toThrow(/expired/i)
+    expect(sendDeposit).not.toHaveBeenCalled()
+
+    const header = await createCredential(charge(), challenge, { hash: HASH })
+    expect(Credential.deserialize<Types.HashPayload>(header).payload.hash).toBe(HASH)
+  })
+
   test('throws when no payment path is configured', async () => {
     const method = charge()
     const challenge = makeChallenge(arbitrumUsdcRequest)
@@ -467,6 +485,33 @@ describe('resume(): a paid request is sent again while the server answers 5xx', 
       headers: { 'payment-authorization': 'Payment abc' },
     })
     expect(second.sent).toHaveLength(2)
+  })
+
+  test('aborting the request ends the wait at once', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 503 }))
+    const controller = new AbortController()
+    const pending = resume(fetch, { delayMs: 60_000 })(URL_, {
+      ...paid,
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(new Error('caller gave up')), 10)
+    await expect(pending).rejects.toThrow('caller gave up')
+    expect(sent).toHaveLength(1)
+  })
+
+  test('Retry-After is capped by maxDelayMs', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fetch, sent } = scripted(
+        new Response(null, { status: 503, headers: { 'retry-after': '3600' } }),
+      )
+      const pending = resume(fetch, { maxDelayMs: 50 })(URL_, paid)
+      await vi.advanceTimersByTimeAsync(60)
+      expect(sent).toHaveLength(2)
+      expect((await pending).status).toBe(200)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test('it waits as long as Retry-After asks', async () => {

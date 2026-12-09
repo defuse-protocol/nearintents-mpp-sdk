@@ -15,6 +15,8 @@ export type PayOutcome = {
   status: number
   body: unknown
   receipt?: Types.NearIntentsReceipt | undefined
+  /** The purchase is not over: the same challenge can be presented again. */
+  pending?: boolean | undefined
   problem?: { type?: string; title?: string; detail?: string } | undefined
 }
 
@@ -60,8 +62,12 @@ export async function probe(
   if (response.status !== 402) {
     return { status: response.status, body: await response.json().catch(() => undefined) }
   }
-  shown.set(url, response)
   const challenge = Challenge.fromResponse(response)
+  // The checks the client method makes before it pays (asset, network, amount
+  // cap) also guard a deposit sent by hand: nothing outside them is shown.
+  if (!method.canHandleChallenge?.({ challenge } as never))
+    throw new Error("The server asks for a payment outside this page's policy; nothing to pay.")
+  shown.set(url, response)
   return {
     status: 402,
     challenge: {
@@ -74,11 +80,13 @@ export async function probe(
 
 // While a deposit is still settling the server answers 503 or 504; resume()
 // presents the same credential again instead of starting a second purchase.
-const send = resume()
+// 120 attempts is about 100 minutes: long enough for a Bitcoin deposit.
+const send = resume(globalThis.fetch, { attempts: 120 })
 
 // One client for the page: its method remembers the deposits each wallet made,
 // so a retry re-presents a deposit instead of paying its address again.
-const mppx = Mppx.create({ fetch: send, methods: [charge({ policy })], polyfill: false })
+const method = charge({ policy })
+const mppx = Mppx.create({ fetch: send, methods: [method], polyfill: false })
 
 /**
  * Pays the challenge the page is showing through the package's client method:
@@ -110,18 +118,20 @@ export async function pay(
     const problem = response.status === 402 ? await response.clone().json() : undefined
     if (!String(problem?.type).endsWith('/payment-expired')) break
   }
-  shown.delete(url)
 
   if (response.ok) {
+    shown.delete(url)
     return {
       status: response.status,
       body: await response.json().catch(() => undefined),
       receipt: Receipt.fromResponse(response) as Types.NearIntentsReceipt,
     }
   }
-  return {
-    status: response.status,
-    body: undefined,
-    problem: await response.json().catch(() => undefined),
-  }
+  const problem = await response.json().catch(() => undefined)
+  // The purchase is over on invalid-challenge (settled or refused). Anything
+  // else (still settling, deposit incomplete) is presented again against the
+  // same address, so the challenge is kept.
+  const pending = !String(problem?.type).endsWith('/invalid-challenge')
+  if (!pending) shown.delete(url)
+  return { status: response.status, body: undefined, problem, pending }
 }
