@@ -75,8 +75,10 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    `invalid-challenge`. mppx 0.17 clients then pay the fresh challenge in the
    same fetch; mppx ≥ 0.22 clients stop there and the caller's next request
    gets a fresh quote (the cache pointer is dropped on terminal). Covered by
-   the client-fetch-loop tests. An upstream mppx hook to re-resolve the retry
-   challenge post-verify would remove the echo.
+   the client-fetch-loop tests. mppx ≥ 0.22.4 can rebuild the retry challenge
+   after a failed `verify` (`rebuildChallengeOnFailure` on `Method.toServer`,
+   which re-runs the `request` hook with a `null` credential). This method does
+   not set it, so the echo and the pay-once rule above still apply.
 9. **Refund ownership is resolved before the wet quote:** `refundTo` accepts a
    fixed address or a per-request resolver. Prefer authenticated payer context;
    the resolved address is included in quote identity + `stableBinding`, and
