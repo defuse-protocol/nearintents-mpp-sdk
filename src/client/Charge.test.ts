@@ -1,9 +1,15 @@
 import { Challenge, Credential } from 'mppx'
 import { describe, expect, test, vi } from 'vitest'
 
-import { arbitrumUsdcRequest, btcRequest, makeChallenge, secretKey } from '../../test/vectors.js'
+import {
+  arbitrumUsdcRequest,
+  btcRequest,
+  makeChallenge,
+  makeCredentialHeader,
+  secretKey,
+} from '../../test/vectors.js'
 import type * as Types from '../Types.js'
-import { charge } from './Charge.js'
+import { charge, resume } from './Charge.js'
 
 const HASH = '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a'
 
@@ -71,6 +77,24 @@ describe('createCredential with context.hash (bring-your-own-broadcast)', () => 
       expires: new Date(Date.now() - 1000).toISOString(),
     })
     await expect(createCredential(method, challenge, { hash: HASH })).rejects.toThrow(/expired/i)
+  })
+
+  test('refuses to broadcast after the deposit deadline; a deposit already sent is still presented', async () => {
+    const request = {
+      ...arbitrumUsdcRequest,
+      methodDetails: {
+        ...arbitrumUsdcRequest.methodDetails,
+        depositDeadline: new Date(Date.now() - 1000).toISOString(),
+      },
+    }
+    // A re-issued challenge: `expires` is fresh, the deadline 1Click enforces is not.
+    const challenge = makeChallenge(request)
+    const sendDeposit = vi.fn(async () => HASH)
+    await expect(createCredential(charge({ sendDeposit }), challenge)).rejects.toThrow(/expired/i)
+    expect(sendDeposit).not.toHaveBeenCalled()
+
+    const header = await createCredential(charge(), challenge, { hash: HASH })
+    expect(Credential.deserialize<Types.HashPayload>(header).payload.hash).toBe(HASH)
   })
 
   test('throws when no payment path is configured', async () => {
@@ -404,6 +428,217 @@ describe('each deposit address is paid at most once', () => {
       vi.advanceTimersByTime(expiresIn + day + 1000)
       await createCredential(method, makeChallenge(arbitrumUsdcRequest))
       expect(sent).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('resume(): a paid request is sent again while the server answers 5xx', () => {
+  const URL_ = 'https://api.example.com/resource'
+  const paid = { headers: { authorization: 'Payment abc' } }
+
+  /** A fetch that answers with `responses` in order, recording what it was sent. */
+  function scripted(...responses: Response[]) {
+    const sent: (string | null)[] = []
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(new Request(input, init).headers.get('authorization'))
+      return responses.shift() ?? new Response('ok')
+    }) as typeof globalThis.fetch
+    return { fetch, sent }
+  }
+
+  test('the same credential is presented until the answer is not a 5xx', async () => {
+    const { fetch, sent } = scripted(
+      new Response(null, { status: 504 }),
+      new Response(null, { status: 503 }),
+    )
+    const response = await resume(fetch, { delayMs: 1 })(URL_, paid)
+    expect(response.status).toBe(200)
+    expect(sent).toEqual(['Payment abc', 'Payment abc', 'Payment abc'])
+  })
+
+  test('a 402 is an answer, not something to wait out', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 402 }))
+    expect((await resume(fetch, { delayMs: 1 })(URL_, paid)).status).toBe(402)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('it gives up after `attempts` and returns the last answer', async () => {
+    const responses = [1, 2, 3, 4].map(() => new Response(null, { status: 503 }))
+    const { fetch, sent } = scripted(...responses)
+    expect((await resume(fetch, { attempts: 3, delayMs: 1 })(URL_, paid)).status).toBe(503)
+    expect(sent).toHaveLength(3)
+  })
+
+  describe('how long it keeps presenting', () => {
+    /** A credential whose deposit can settle for four more minutes: deadline in 60 s, estimate 120 s, a minute of slack. */
+    const settling = (depositDeadline = new Date(Date.now() + 60_000).toISOString()) => ({
+      headers: {
+        authorization: makeCredentialHeader(
+          makeChallenge({
+            ...arbitrumUsdcRequest,
+            methodDetails: {
+              ...arbitrumUsdcRequest.methodDetails,
+              depositDeadline,
+            },
+          }),
+          { hash: HASH },
+        ),
+      },
+    })
+    const HOUR = 3_600_000
+
+    /** Runs resume() against a server that always answers `status`, on fake timers. */
+    async function against(status: number, init: RequestInit, options?: resume.Options) {
+      const state = { sent: 0, done: false }
+      const fetch = (async () => {
+        state.sent++
+        return new Response(null, { status })
+      }) as typeof globalThis.fetch
+      void resume(fetch, options)(URL_, init).then(() => {
+        state.done = true
+      })
+      return state
+    }
+
+    test('by default, for as long as the deposit can still settle', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling())
+        await vi.advanceTimersByTimeAsync(230_000)
+        expect(state.done).toBe(false)
+        expect(state.sent).toBeGreaterThan(40) // one attempt every 5 seconds
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a plain 500 gets the 10 attempts only, even while the deposit can still settle', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(500, settling())
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 10, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a deadline the server sets cannot outlast the ceiling the client sets', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling('2099-01-01T00:00:00.000Z'), {
+          maxDurationMs: 100_000,
+        })
+        await vi.advanceTimersByTimeAsync(90_000)
+        expect(state.done).toBe(false)
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('that ceiling is 4 hours by default', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling('2099-01-01T00:00:00.000Z'))
+        await vi.advanceTimersByTimeAsync(4 * HOUR - 60_000)
+        expect(state.done).toBe(false)
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('10 attempts for a credential that names no deposit deadline', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, paid)
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 10, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('an explicit `attempts` is a hard cap, whatever the deadline', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling(), { attempts: 3 })
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 3, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  test('a request without a Payment credential is sent once', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 503 }))
+    expect((await resume(fetch, { delayMs: 1 })(URL_)).status).toBe(503)
+    expect(
+      (await resume(fetch, { delayMs: 1 })(URL_, { headers: { authorization: 'Bearer x' } }))
+        .status,
+    ).toBe(200)
+    expect(sent).toHaveLength(2)
+  })
+
+  test('a credential on a Request object or in Payment-Authorization counts', async () => {
+    const first = scripted(new Response(null, { status: 503 }))
+    await resume(first.fetch, { delayMs: 1 })(new Request(URL_, paid))
+    expect(first.sent).toHaveLength(2)
+
+    const second = scripted(new Response(null, { status: 503 }))
+    await resume(second.fetch, { delayMs: 1 })(URL_, {
+      headers: { 'payment-authorization': 'Payment abc' },
+    })
+    expect(second.sent).toHaveLength(2)
+  })
+
+  test('aborting the request ends the wait at once', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 503 }))
+    const controller = new AbortController()
+    const pending = resume(fetch, { delayMs: 60_000 })(URL_, {
+      ...paid,
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(new Error('caller gave up')), 10)
+    await expect(pending).rejects.toThrow('caller gave up')
+    expect(sent).toHaveLength(1)
+  })
+
+  test('Retry-After is capped by maxDelayMs', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fetch, sent } = scripted(
+        new Response(null, { status: 503, headers: { 'retry-after': '3600' } }),
+      )
+      const pending = resume(fetch, { maxDelayMs: 50 })(URL_, paid)
+      await vi.advanceTimersByTimeAsync(60)
+      expect(sent).toHaveLength(2)
+      expect((await pending).status).toBe(200)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('it waits as long as Retry-After asks', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fetch, sent } = scripted(
+        new Response(null, { status: 503, headers: { 'retry-after': '7' } }),
+      )
+      const pending = resume(fetch, { delayMs: 1 })(URL_, paid)
+      await vi.advanceTimersByTimeAsync(6_900)
+      expect(sent).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(sent).toHaveLength(2)
+      expect((await pending).status).toBe(200)
     } finally {
       vi.useRealTimers()
     }

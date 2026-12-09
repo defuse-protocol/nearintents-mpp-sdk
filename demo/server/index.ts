@@ -9,13 +9,18 @@
  * Vite dev server proxies /api during development).
  *
  * Run:  pnpm demo:server
- * Env:  ONE_CLICK_JWT, MPP_SECRET_KEY, MERCHANT_RECIPIENT,
- *       REFUND_TO_ARB, REFUND_TO_BTC, PORT (default 8402)
+ * Env:  MPP_SECRET_KEY, MERCHANT_RECIPIENT, REFUND_TO_ARB, REFUND_TO_BTC
+ *       (all required), ONE_CLICK_JWT, PORT (default 8402)
+ *
+ * Before deploying it: put a rate limiter in front (every request without a
+ * credential costs one 1Click quote) and replace Store.memory() with a
+ * durable store shared by every instance.
  */
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Store } from 'mppx'
 import { Expires, Mppx, NodeListener } from 'mppx/server'
 
 import { nearintents } from '../../src/server/index.js'
@@ -32,15 +37,23 @@ const BTC = 'bip122:000000000019d6689c085ae165831e93/slip44:0'
 
 const jwt = process.env.ONE_CLICK_JWT
 if (!jwt) console.warn('ONE_CLICK_JWT is not set — quotes will incur the 0.2% unauthenticated fee.')
-const secretKey = process.env.MPP_SECRET_KEY ?? 'dev-only-secret-key-of-at-least-32-bytes!'
-const destinationRecipient = process.env.MERCHANT_RECIPIENT ?? 'merchant.near'
-if (!process.env.MERCHANT_RECIPIENT)
-  console.warn('MERCHANT_RECIPIENT is not set — using the "merchant.near" placeholder.')
+
+// No fallbacks: a published default secret lets anyone forge challenges, and
+// a default payout or refund address sends real funds to someone else.
+function required(name: string): string {
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is not set (see .env.example).`)
+  return value
+}
+// Mppx.create() and nearintents.charge() both read MPP_SECRET_KEY themselves.
+required('MPP_SECRET_KEY')
 
 const shared = {
   destinationAsset: NEAR_USDC,
-  destinationRecipient,
+  destinationRecipient: required('MERCHANT_RECIPIENT'),
   oneClick: { ...(jwt && { jwt }) },
+  // Single process only: the settled marker in this store is what stops a second delivery.
+  store: Store.memory(),
 } satisfies Partial<Parameters<typeof nearintents.charge>[0]>
 
 /** Merchant-side visibility: settlement progress as one log line per event. */
@@ -55,33 +68,29 @@ function logEvent(route: string) {
 }
 
 const arb = Mppx.create({
-  secretKey,
   methods: [
     nearintents.charge({
       ...shared,
       originAsset: ARB_USDC,
-      refundTo: process.env.REFUND_TO_ARB ?? '0x2527D02599Ba641c19Fea793Cd0f9A6e8457c317',
+      refundTo: required('REFUND_TO_ARB'),
       amountOut: '100000', // 0.10 USDC to the merchant
       description: 'Alpha terminal insight (pay with USDC on Arbitrum)',
-      expiresWindow: 300,
       onEvent: logEvent('insight'),
     }),
   ],
 })
 
 const btc = Mppx.create({
-  secretKey,
   methods: [
     nearintents.charge({
       ...shared,
       originAsset: BTC,
-      refundTo: process.env.REFUND_TO_BTC ?? 'bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h',
+      refundTo: required('REFUND_TO_BTC'),
       // Above the PoA-bridge minimum for BTC-origin deposits.
       amountOut: '6000000', // 6 USDC to the merchant
       description: 'Cross-chain flow report (pay with native BTC)',
-      expiresWindow: 45 * 60,
+      // The 45-minute window is set on the route; the deposit may still arrive for an hour after it.
       quoteDeadlineBuffer: 60 * 60,
-      settlementTimeout: 120,
       onEvent: logEvent('report'),
     }),
   ],

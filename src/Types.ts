@@ -198,6 +198,12 @@ export const MethodDetailsSchema = z.object({
   timeEstimate: z.optional(z.number()),
   /** Origin-chain address refunded if the swap fails or excess exists. */
   refundTo: z.string().check(z.minLength(1)),
+  /**
+   * Latest time (ISO 8601) the backend accepts a deposit at `recipient`; a
+   * later deposit is refunded. Not in draft-01: this server always sets it and
+   * redeems a challenge only until 24 h after it.
+   */
+  depositDeadline: z.optional(z.datetime()),
   /** Settlement backend disclosure. Always "near-intents" for this method. */
   settlementBackend: z.optional(z.literal(settlementBackend)),
   /** Ordered list of accepted credential types. Only "hash" is valid for this method. */

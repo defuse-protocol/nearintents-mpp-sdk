@@ -34,7 +34,7 @@ export declare namespace SettlementFailedError {
  * The 1Click backend was unreachable during a required check. Per the spec
  * (§Verification), this MUST surface as an HTTP 5xx — never as
  * `verification-failed` — and the credential MUST NOT be settled or consumed.
- * The client retries the same credential once the backend recovers.
+ * The client presents the same credential again (`Retry-After` says when).
  */
 export class SettlementUnavailableError extends Errors.PaymentError {
   override readonly name = 'SettlementUnavailableError'
@@ -43,11 +43,12 @@ export class SettlementUnavailableError extends Errors.PaymentError {
   readonly type = 'https://paymentauth.org/problems/server-error'
 
   constructor(options: SettlementUnavailableError.Options = {}) {
-    const { reason } = options
+    const { reason, retryAfter = 5 } = options
     super(
       reason
         ? `Settlement backend unavailable: ${reason}.`
-        : 'Settlement backend unavailable; retry the same credential later.',
+        : 'Settlement backend unavailable; present the same credential again later.',
+      { retryAfter },
     )
   }
 }
@@ -55,6 +56,8 @@ export class SettlementUnavailableError extends Errors.PaymentError {
 export declare namespace SettlementUnavailableError {
   type Options = {
     reason?: string | undefined
+    /** Seconds after which the client may retry, sent as `Retry-After`. @default 5 */
+    retryAfter?: number | undefined
   }
 }
 
@@ -70,17 +73,20 @@ export class SettlementTimeoutError extends Errors.PaymentError {
   readonly type = 'https://paymentauth.org/problems/server-error'
 
   constructor(options: SettlementTimeoutError.Options = {}) {
-    const { timeoutMs } = options
+    const { retryAfter = 5, timeoutMs } = options
     super(
       `Settlement did not reach a terminal state${
         timeoutMs !== undefined ? ` within ${timeoutMs}ms` : ''
-      }; re-present the same credential later.`,
+      }; present the same credential again later.`,
+      { retryAfter },
     )
   }
 }
 
 export declare namespace SettlementTimeoutError {
   type Options = {
+    /** Seconds after which the client may retry, sent as `Retry-After`. @default 5 */
+    retryAfter?: number | undefined
     timeoutMs?: number | undefined
   }
 }

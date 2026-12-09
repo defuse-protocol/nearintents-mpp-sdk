@@ -104,16 +104,23 @@ describe('endpoints', () => {
     await expect(OneClick.getTokens({ requestTimeoutMs: 0 })).rejects.toThrow(/positive finite/)
   })
 
-  test('submitDeposit records the tx hash and advances the swap toward the outcome', async () => {
+  test('submitDeposit records the tx hash; only an observed deposit is listed and moves the swap', async () => {
     const { config } = await setup()
     const { quote } = await OneClick.quote(config, quoteParameters)
+    const txHash = '0xDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeef'
 
-    const result = await OneClick.submitDeposit(config, {
-      txHash: '0xDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeef',
+    const submitted = await OneClick.submitDeposit(config, {
+      txHash,
       depositAddress: quote.depositAddress,
     })
-    expect(result.status).toBe('KNOWN_DEPOSIT_TX')
+    expect(submitted.status).toBe('PENDING_DEPOSIT')
+    expect(OneClick.matchesOriginTx(submitted, txHash)).toBe(false)
     expect(mock.quotes.get(quote.depositAddress)?.submittedTxHashes).toHaveLength(1)
+
+    mock.deposit(quote.depositAddress, txHash)
+    const observed = await OneClick.getStatus(config, { depositAddress: quote.depositAddress })
+    expect(observed.status).toBe('KNOWN_DEPOSIT_TX')
+    expect(OneClick.matchesOriginTx(observed, txHash)).toBe(true)
   })
 })
 
@@ -121,10 +128,10 @@ describe('pollToTerminal', () => {
   test('polls through PROCESSING to SUCCESS', async () => {
     const { config } = await setup()
     const { quote } = await OneClick.quote(config, quoteParameters)
-    await OneClick.submitDeposit(config, {
-      txHash: '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a',
-      depositAddress: quote.depositAddress,
-    })
+    mock.deposit(
+      quote.depositAddress,
+      '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a',
+    )
 
     const result = await OneClick.pollToTerminal(config, {
       depositAddress: quote.depositAddress,
@@ -145,7 +152,7 @@ describe('pollToTerminal', () => {
     const { config } = await setup()
     mock.script({ outcome: 'REFUNDED', refundReason: 'solver timeout' })
     const { quote } = await OneClick.quote(config, quoteParameters)
-    await OneClick.submitDeposit(config, { txHash: '0x1', depositAddress: quote.depositAddress })
+    mock.deposit(quote.depositAddress, '0x1')
 
     const result = await OneClick.pollToTerminal(config, {
       depositAddress: quote.depositAddress,

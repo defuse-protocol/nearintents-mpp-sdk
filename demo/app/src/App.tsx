@@ -43,6 +43,8 @@ type Flow =
   | {
       state: 'failed'
       product: Product
+      /** Set while the purchase is not over: the same challenge can be presented again. */
+      challenge?: DecodedChallenge | undefined
       problem?: { type?: string; title?: string; detail?: string } | undefined
       message?: string | undefined
     }
@@ -55,7 +57,8 @@ function useCountdown(expires: string | undefined): string {
   }, [])
   if (!expires) return '—'
   const remaining = Math.floor((new Date(expires).getTime() - now) / 1000)
-  if (remaining <= 0) return 'expired — get a fresh challenge'
+  if (remaining <= 0)
+    return 'expired — do not pay it now; a deposit already sent can still be submitted'
   return `${Math.floor(remaining / 60)}m ${remaining % 60}s`
 }
 
@@ -98,7 +101,8 @@ function ChallengePanel(props: {
       <h3>402 Payment Required</h3>
       <p className="muted">
         The server minted a single-use 1Click deposit address for this exact purchase. Send the
-        deposit on the origin chain, then present the transaction hash.
+        deposit on the origin chain, then present the transaction hash here. A fresh challenge is a
+        new purchase with a new address: do not ask for one after paying this one.
       </p>
       <div className="grid">
         <span>send</span>
@@ -223,11 +227,18 @@ export default function App() {
           walletClient: options.hash ? undefined : wallet?.client,
         })
         if (outcome.status === 200) setFlow({ state: 'paid', product, outcome })
-        else setFlow({ state: 'failed', product, problem: outcome.problem })
+        else
+          setFlow({
+            state: 'failed',
+            product,
+            problem: outcome.problem,
+            challenge: outcome.pending ? challenge : undefined,
+          })
       } catch (error) {
         setFlow({
           state: 'failed',
           product,
+          challenge,
           message: error instanceof Error ? error.message : String(error),
         })
       }
@@ -303,7 +314,32 @@ export default function App() {
             {flow.problem?.detail ? ` — ${flow.problem.detail}` : ''}
             {flow.message ? ` ${flow.message}` : ''}
           </p>
-          <button type="button" className="primary" onClick={() => startFlow(flow.product)}>
+          {flow.challenge && (
+            <>
+              <p className="muted">
+                This purchase is not over. If you already paid, go back and submit the same deposit
+                again: a fresh challenge has a new address.
+              </p>
+              <button
+                type="button"
+                className="primary"
+                onClick={() =>
+                  setFlow({
+                    state: 'challenge',
+                    product: flow.product,
+                    challenge: flow.challenge as DecodedChallenge,
+                  })
+                }
+              >
+                Back to this challenge
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={flow.challenge ? 'ghost' : 'primary'}
+            onClick={() => startFlow(flow.product)}
+          >
             Get a fresh challenge
           </button>
         </div>

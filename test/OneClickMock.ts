@@ -153,7 +153,7 @@ export type QuoteScript = {
   noSwap?: boolean
   /** Merged last into every status's `swapDetails`. */
   swapDetails?: SwapDetails
-  /** Overrides the origin-chain tx hashes reported by /v0/status (defaults to the submitted hashes). */
+  /** Overrides the origin-chain tx hashes reported by /v0/status (defaults to the observed deposits). */
   originTxHashes?: string[]
   refundReason?: string
   depositedAmount?: string
@@ -167,7 +167,10 @@ export type QuoteState = {
   script: QuoteScript
   /** Remaining scripted statuses; the last entry repeats forever. */
   sequence: ScriptedStatus[]
+  /** Hashes posted to /v0/deposit/submit. 1Click never lists a hash for that alone. */
   submittedTxHashes: string[]
+  /** Deposits seen on the origin chain (see {@link OneClickMock.deposit}); what /v0/status lists. */
+  observedTxHashes: string[]
 }
 
 export type RequestLogEntry = {
@@ -185,10 +188,15 @@ export type OneClickMock = {
   tokens: TokenInfo[]
   /** Queues scripting for the next quote(s), FIFO. */
   script(script: QuoteScript): void
+  /**
+   * A deposit lands on the origin chain: /v0/status lists its hash from now on
+   * and the default status sequence advances toward the scripted outcome.
+   */
+  deposit(depositAddress: string, txHash: string): void
   /** Replaces the remaining status sequence for a deposit address. */
   setStatuses(depositAddress: string, statuses: ScriptedStatus[]): void
-  /** Returns 500 for the next `n` requests (any endpoint). */
-  failNextRequests(n: number): void
+  /** Answers the next `n` requests (any endpoint) with `status`. @default 500 */
+  failNextRequests(n: number, status?: number): void
   /** All requests received, for wire-level assertions. */
   requests: RequestLogEntry[]
   /** Minted quotes by deposit address, for state assertions. */
@@ -203,6 +211,7 @@ export async function createOneClickMock(
   const quotes = new Map<string, QuoteState>()
   const requests: RequestLogEntry[] = []
   let failCount = 0
+  let failStatus = 500
   let mintCounter = 0
 
   function buildStatusResult(state: QuoteState): StatusResult {
@@ -210,7 +219,7 @@ export async function createOneClickMock(
     if (state.sequence.length > 1) state.sequence.shift()
     const status = typeof entry === 'string' ? entry : entry.status
 
-    const originTxHashes = state.script.originTxHashes ?? state.submittedTxHashes
+    const originTxHashes = state.script.originTxHashes ?? state.observedTxHashes
     const base: StatusResult = {
       status,
       updatedAt: new Date().toISOString(),
@@ -284,7 +293,7 @@ export async function createOneClickMock(
 
       if (failCount > 0) {
         failCount--
-        return json(500, { message: 'mock internal error' })
+        return json(failStatus, { message: 'mock error' })
       }
 
       if (request.method === 'GET' && url.pathname === '/v0/tokens') return json(200, tokens)
@@ -339,6 +348,7 @@ export async function createOneClickMock(
           script,
           sequence: script.statuses ? [...script.statuses] : ['PENDING_DEPOSIT'],
           submittedTxHashes: [],
+          observedTxHashes: [],
         })
 
         return json(201, {
@@ -357,14 +367,10 @@ export async function createOneClickMock(
         }
         const state = depositAddress ? quotes.get(depositAddress) : undefined
         if (!state) return json(404, { message: 'Deposit address not found' })
+        // Submitting a hash is only a hint: it is neither listed by /v0/status
+        // nor moves the swap. Only an observed deposit does (see deposit()).
         if (txHash && !state.submittedTxHashes.includes(txHash))
           state.submittedTxHashes.push(txHash)
-        // A submitted deposit advances the pristine default sequence toward
-        // the scripted outcome; sequences set via script.statuses or
-        // setStatuses() are left untouched.
-        const pristine = state.sequence.length === 1 && state.sequence[0] === 'PENDING_DEPOSIT'
-        if (!state.script.statuses && pristine)
-          state.sequence = ['KNOWN_DEPOSIT_TX', 'PROCESSING', state.script.outcome ?? 'SUCCESS']
         return json(201, buildStatusResult({ ...state, sequence: [state.sequence[0]!] }))
       }
 
@@ -381,6 +387,12 @@ export async function createOneClickMock(
     })
   })
 
+  function stateOf(depositAddress: string): QuoteState {
+    const state = quotes.get(depositAddress)
+    if (!state) throw new Error(`No mock quote for deposit address "${depositAddress}".`)
+    return state
+  }
+
   return {
     url: server.url,
     close: () => server.close(),
@@ -388,13 +400,20 @@ export async function createOneClickMock(
     script: (script) => {
       scripts.push(script)
     },
-    setStatuses: (depositAddress, statuses) => {
-      const state = quotes.get(depositAddress)
-      if (!state) throw new Error(`No mock quote for deposit address "${depositAddress}".`)
-      state.sequence = [...statuses]
+    deposit: (depositAddress, txHash) => {
+      const state = stateOf(depositAddress)
+      if (!state.observedTxHashes.includes(txHash)) state.observedTxHashes.push(txHash)
+      // Sequences set via script.statuses or setStatuses() are left untouched.
+      const pristine = state.sequence.length === 1 && state.sequence[0] === 'PENDING_DEPOSIT'
+      if (!state.script.statuses && pristine)
+        state.sequence = ['KNOWN_DEPOSIT_TX', 'PROCESSING', state.script.outcome ?? 'SUCCESS']
     },
-    failNextRequests: (n) => {
+    setStatuses: (depositAddress, statuses) => {
+      stateOf(depositAddress).sequence = [...statuses]
+    },
+    failNextRequests: (n, status = 500) => {
       failCount = n
+      failStatus = status
     },
     requests,
     quotes,

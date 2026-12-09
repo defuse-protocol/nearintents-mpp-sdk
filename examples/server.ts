@@ -9,13 +9,17 @@
  *
  * Run:  pnpm example:server
  * Env:  ONE_CLICK_JWT      1Click partner JWT (unauthenticated works, 0.2% fee)
- *       MPP_SECRET_KEY     challenge-HMAC secret, ≥32 bytes (dev default below)
- *       MERCHANT_RECIPIENT NEAR account receiving the funds
- *       REFUND_TO_ARB      custodial merchant refund address on Arbitrum
- *       REFUND_TO_BTC      custodial merchant refund address on Bitcoin
+ *       MPP_SECRET_KEY     challenge-HMAC secret, ≥32 bytes (required)
+ *       MERCHANT_RECIPIENT NEAR account receiving the funds (required)
+ *       REFUND_TO_ARB      custodial merchant refund address on Arbitrum (required)
+ *       REFUND_TO_BTC      custodial merchant refund address on Bitcoin (required)
  *       PORT               listen port (default 8402)
+ *
+ * Put a rate limiter in front of paid routes in production: every request
+ * without a credential costs one 1Click quote.
  */
 import * as http from 'node:http'
+import { Store } from 'mppx'
 import { Expires, Mppx, NodeListener } from 'mppx/server'
 
 import { nearintents } from '../src/server/index.js'
@@ -28,16 +32,24 @@ const BTC = 'bip122:000000000019d6689c085ae165831e93/slip44:0'
 const jwt = process.env.ONE_CLICK_JWT
 if (!jwt) console.warn('ONE_CLICK_JWT is not set — quotes will incur the 0.2% unauthenticated fee.')
 
-const secretKey = process.env.MPP_SECRET_KEY ?? 'dev-only-secret-key-of-at-least-32-bytes!'
-const destinationRecipient = process.env.MERCHANT_RECIPIENT ?? 'merchant.near'
-if (!process.env.MERCHANT_RECIPIENT)
-  console.warn('MERCHANT_RECIPIENT is not set — using the "merchant.near" placeholder.')
+// No fallbacks: a published default secret lets anyone forge challenges, and
+// a default payout or refund address sends real funds to someone else.
+function required(name: string): string {
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is not set (see .env.example).`)
+  return value
+}
+// Mppx.create() and nearintents.charge() both read MPP_SECRET_KEY themselves.
+required('MPP_SECRET_KEY')
 
 const shared = {
   destinationAsset: NEAR_USDC,
-  destinationRecipient,
+  destinationRecipient: required('MERCHANT_RECIPIENT'),
   amountOut: '100000', // 0.10 USDC (6 decimals) delivered to the merchant
   oneClick: { ...(jwt && { jwt }) },
+  // Single process only. In production use a durable store shared by every
+  // instance (e.g. Store.redis): it is what stops a second delivery.
+  store: Store.memory(),
 } satisfies Partial<Parameters<typeof nearintents.charge>[0]>
 
 /** Merchant-side visibility: settlement progress as one log line per event. */
@@ -54,21 +66,18 @@ function logEvent(route: string) {
 // Separate Mppx instances: both methods are nearintents/charge, and route
 // windows differ per origin.
 const arb = Mppx.create({
-  secretKey,
   methods: [
     nearintents.charge({
       ...shared,
       originAsset: ARB_USDC,
-      refundTo: process.env.REFUND_TO_ARB ?? '0x2527D02599Ba641c19Fea793Cd0f9A6e8457c317',
+      refundTo: required('REFUND_TO_ARB'),
       description: 'Premium data (pay with USDC on Arbitrum)',
-      expiresWindow: 300,
       onEvent: logEvent('premium'),
     }),
   ],
 })
 
 const btc = Mppx.create({
-  secretKey,
   methods: [
     nearintents.charge({
       ...shared,
@@ -76,14 +85,13 @@ const btc = Mppx.create({
       // BTC-origin deposits ride the PoA bridge, which enforces a minimum
       // deposit (≈ a few USD) — micro-prices are Arbitrum-route territory.
       amountOut: '6000000', // 6 USDC
-      refundTo: process.env.REFUND_TO_BTC ?? 'bc1qm34lsc65zpw79lxes69zkqmk6ee3ewf0j77s3h',
+      refundTo: required('REFUND_TO_BTC'),
       description: 'Premium data (pay with native BTC)',
-      // Slow-finality origin: long deposit window, and cap how long a single
-      // request is held during settlement (clients re-present the credential
-      // on 504 — see the 202/retry discussion in the README).
-      expiresWindow: 45 * 60,
+      // Slow-finality origin: the 45-minute window is set on the route below,
+      // and the deposit may still arrive for an hour after it. A request is
+      // held for 25 seconds at most; the client presents the same credential
+      // again on 504 (see `nearintents.resume()` in examples/client.ts).
       quoteDeadlineBuffer: 60 * 60,
-      settlementTimeout: 120,
       onEvent: logEvent('premium-btc'),
     }),
   ],
