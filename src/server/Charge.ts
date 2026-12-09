@@ -124,7 +124,7 @@ export function charge(parameters: charge.Parameters) {
     throw new Error('nearintents-mpp-sdk: amountOut must be a positive base-unit integer string.')
 
   const quoteDeadlineBufferMs = (parameters.quoteDeadlineBuffer ?? 900) * 1000
-  const settlementTimeoutMs = (parameters.settlementTimeout ?? 45) * 1000
+  const settlementTimeoutMs = (parameters.settlementTimeout ?? 25) * 1000
   const pollIntervalMs = parameters.pollInterval ?? 2000
 
   assertPositiveFinite('quoteDeadlineBuffer', quoteDeadlineBufferMs)
@@ -404,6 +404,12 @@ export function charge(parameters: charge.Parameters) {
         })
       const { externalId, methodDetails, recipient } = request
       const depositMemo = methodDetails.depositMemo ?? undefined
+      // How soon to present again after a 503 or 504: 5 to 60 seconds. A slow
+      // origin is asked back less often, so its settlement costs fewer polls.
+      const retryAfter = Math.min(
+        60,
+        Math.max(5, Math.ceil((methodDetails.timeEstimate ?? 0) / 20)),
+      )
 
       // Spec §Verification step 2: a hash consumed by a terminal settlement
       // is never accepted again.
@@ -419,7 +425,7 @@ export function charge(parameters: charge.Parameters) {
       const owner = crypto.randomUUID()
       const leaseUntil = Date.now() + settlementTimeoutMs + 60_000
       if (!(await Store.tryClaim(store, claimKey(recipient), leaseUntil, owner)))
-        throw new SettlementTimeoutError()
+        throw new SettlementTimeoutError({ retryAfter })
 
       try {
         // Spec §Settlement step 1: notify the backend (optional accelerator;
@@ -539,6 +545,7 @@ export function charge(parameters: charge.Parameters) {
           })
           throw new SettlementUnavailableError({
             reason: `${error.message}; present the same credential again later`,
+            retryAfter,
           })
         }
         if (error instanceof OneClick.PollTimeoutError) {
@@ -548,7 +555,7 @@ export function charge(parameters: charge.Parameters) {
             originTxHash: hash,
             reason: 'timeout',
           })
-          throw new SettlementTimeoutError({ timeoutMs: settlementTimeoutMs })
+          throw new SettlementTimeoutError({ retryAfter, timeoutMs: settlementTimeoutMs })
         }
         throw error
       } finally {
@@ -713,7 +720,9 @@ export declare namespace charge {
     /**
      * Seconds verify() holds the request while polling for a terminal status
      * before it answers 504. Keep it below any proxy timeout in front of the
-     * server: the client presents the same credential again. @default 45
+     * server (the default fits under the common 30 s limit): a response that
+     * a proxy cuts off after the deposit settled is lost, and the credential
+     * is then refused. @default 25
      */
     settlementTimeout?: number | undefined
     /** Status poll interval in milliseconds. @default 2000 */

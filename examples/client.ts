@@ -54,10 +54,9 @@ const method = charge({
 
 // While a deposit is still settling the server answers 503 or 504. resume()
 // presents the same credential again; asking for the resource anew instead
-// would start a second purchase at a second deposit address. 120 attempts is
-// about 100 minutes at the server's 45-second hold: long enough for a Bitcoin
-// deposit to be observed.
-const send = resume(fetch, { attempts: 120 })
+// would start a second purchase at a second deposit address. It keeps going
+// for as long as the deposit can still settle (hours for Bitcoin).
+const send = resume()
 const mppx = Mppx.create({ fetch: send, methods: [method], polyfill: false })
 
 const paymentRequired = await fetch(url)

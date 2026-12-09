@@ -386,15 +386,23 @@ class DepositUnconfirmedError extends Error {
  * settling and consumes nothing, so the same credential stays good. Without
  * this, the caller sees the 5xx, and a new `mppx.fetch()` for the resource
  * starts a new purchase at a new deposit address: the payer pays twice.
- * Size `attempts` to the origin chain: each attempt can be held for the
- * server's `settlementTimeout` before the wait. Aborting the request's
- * `signal` ends a wait at once.
+ * On 503 and 504 it keeps presenting until the deposit can no longer settle:
+ * the deposit deadline in the credential's challenge plus its time estimate
+ * (minutes for a fast chain, hours for Bitcoin), and never longer than
+ * `maxDurationMs`, which the server cannot extend. Any other 5xx gets 10
+ * attempts. Aborting the request's `signal` ends it at once. If it returns a
+ * 5xx, keep the credential: it is the only way to redeem that deposit.
  */
 export function resume(
   fetch: typeof globalThis.fetch = globalThis.fetch,
   options: resume.Options = {},
 ): typeof globalThis.fetch {
-  const { attempts = 10, delayMs = 5_000, maxDelayMs = 60_000 } = options
+  const {
+    attempts,
+    delayMs = 5_000,
+    maxDelayMs = 60_000,
+    maxDurationMs = 4 * 60 * 60 * 1000,
+  } = options
   return async (input, init) => {
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     const headers = new Headers(input instanceof Request ? input.headers : undefined)
@@ -402,13 +410,50 @@ export function resume(
     const paid =
       headers.has('payment-authorization') ||
       /(^|,)\s*Payment\s+\S/i.test(headers.get('authorization') ?? '')
+    // The challenge says how long the deposit can still settle; the client's
+    // own ceiling, counted from this first send, bounds what a server can ask.
+    const until = Math.min(
+      settlesBy(headers.get('payment-authorization') ?? headers.get('authorization')),
+      Date.now() + maxDurationMs,
+    )
     for (let attempt = 1; ; attempt++) {
       const response = await fetch(input instanceof Request ? input.clone() : input, init)
-      if (!paid || response.status < 500 || attempt >= attempts) return response
+      if (!paid || response.status < 500) return response
       const retryAfter = Number(response.headers.get('retry-after'))
+      const waitMs = Math.min(retryAfter > 0 ? retryAfter * 1000 : delayMs, maxDelayMs)
+      // An explicit `attempts` is a hard cap. Otherwise: at least 10 attempts,
+      // and, on the two answers that mean "present again", for as long as the
+      // deposit can still settle.
+      const settling = response.status === 503 || response.status === 504
+      const more =
+        attempts !== undefined
+          ? attempt < attempts
+          : attempt < 10 || (settling && Date.now() + waitMs <= until)
+      if (!more) return response
       await response.body?.cancel().catch(() => undefined)
-      await wait(Math.min(retryAfter > 0 ? retryAfter * 1000 : delayMs, maxDelayMs), signal)
+      await wait(waitMs, signal)
     }
+  }
+}
+
+/**
+ * When the deposit a credential presents can no longer settle: the deadline
+ * 1Click enforces for it, plus the swap's time estimate and a minute of
+ * slack. NaN when the credential names no deposit deadline.
+ */
+function settlesBy(header: string | null): number {
+  try {
+    const scheme = header && Credential.extractPaymentScheme(header)
+    if (!scheme) return Number.NaN
+    const { methodDetails } = Credential.deserialize(scheme).challenge
+      .request as Partial<Types.ChargeRequest>
+    return (
+      Date.parse(methodDetails?.depositDeadline ?? '') +
+      (methodDetails?.timeEstimate ?? 0) * 1000 +
+      60_000
+    )
+  } catch {
+    return Number.NaN
   }
 }
 
@@ -430,11 +475,23 @@ function wait(ms: number, signal: AbortSignal | null | undefined): Promise<void>
 
 export declare namespace resume {
   type Options = {
-    /** Most times the request is sent in all. @default 10 */
+    /**
+     * Most times the request is sent in all, as a hard cap. @default at least
+     * 10, and on 503 or 504 for as long as the deposit can still settle (the
+     * challenge's deposit deadline plus its time estimate), up to
+     * `maxDurationMs`
+     */
     attempts?: number | undefined
     /** Wait between attempts when the response has no `Retry-After`, in milliseconds. @default 5000 */
     delayMs?: number | undefined
     /** Longest wait between attempts, whatever `Retry-After` asks, in milliseconds. @default 60000 */
     maxDelayMs?: number | undefined
+    /**
+     * Longest time, from the first send, that it keeps presenting on the
+     * challenge's word, in milliseconds. A deposit deadline set by the server
+     * cannot extend it; raise it for deposit windows longer than this.
+     * @default 14400000 (4 hours)
+     */
+    maxDurationMs?: number | undefined
   }
 }

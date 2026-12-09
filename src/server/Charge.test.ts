@@ -489,7 +489,7 @@ describe('SUCCESS is not proof of payment (1Click reports it for a deposit it ne
       expect(first.status).toBe(402)
       if (first.status !== 402) throw new Error('unreachable')
       expect(first.challenge.status).toBe(503)
-      expect(first.challenge.headers.get('retry-after')).toBe('5')
+      expect(first.challenge.headers.get('retry-after')).toBe('6')
       const { detail } = (await first.challenge.json()) as { detail: string }
       expect(detail).toContain('present the same credential again')
       // Nothing is settled or consumed, and the merchant sees a suspension, not a terminal success.
@@ -584,7 +584,7 @@ describe('replay protection', () => {
     expect(busy.status).toBe(402)
     if (busy.status !== 402) throw new Error('unreachable')
     expect(busy.challenge.status).toBe(504)
-    expect(busy.challenge.headers.get('retry-after')).toBe('5')
+    expect(busy.challenge.headers.get('retry-after')).toBe('6')
     expect(statusCalls()).toBe(0)
     // …and once it lapses the same credential settles.
     await new Promise((resolve) => setTimeout(resolve, 200))
@@ -652,13 +652,23 @@ describe('backend unavailability and settlement timeout (5xx, never verification
     expect(pending.status).toBe(402)
     if (pending.status !== 402) throw new Error('unreachable')
     expect(pending.challenge.status).toBe(504)
-    expect(pending.challenge.headers.get('retry-after')).toBe('5')
+    expect(pending.challenge.headers.get('retry-after')).toBe('6') // a 120 s estimate
 
     mock.setStatuses(DEPOSIT_1, ['SUCCESS'])
     expect((await present(handler, challenge, HASH)).status).toBe(200)
   })
 
-  test('the default hold is 45 seconds', async () => {
+  test('Retry-After grows with the time estimate, up to a minute: a slow origin is polled less often', async () => {
+    const { handler } = await setup({ settlementTimeout: 0.1, pollInterval: 10 })
+    mock.script({ timeEstimate: 1800, statuses: ['PROCESSING'] })
+    const pending = await pay(handler, await get402(handler), HASH)
+    expect(pending.status).toBe(402)
+    if (pending.status !== 402) throw new Error('unreachable')
+    expect(pending.challenge.status).toBe(504)
+    expect(pending.challenge.headers.get('retry-after')).toBe('60')
+  })
+
+  test('the default hold is 25 seconds, below the common 30-second proxy limit', async () => {
     const { handler } = await setup({ settlementTimeout: undefined, pollInterval: 10 })
     mock.script({ statuses: ['PROCESSING'] })
     const challenge = await get402(handler)
@@ -674,11 +684,11 @@ describe('backend unavailability and settlement timeout (5xx, never verification
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), withinMs)),
       ])
     expect(await answered(100)).toBe(false) // polling has started
-    travel(start + 44_000)
+    travel(start + 24_000)
     expect(await answered(100)).toBe(false)
-    travel(start + 45_100)
+    travel(start + 25_100)
     const { body } = await problemOf(await pending)
-    expect(body.detail).toContain('45000ms')
+    expect(body.detail).toContain('25000ms')
   })
 })
 

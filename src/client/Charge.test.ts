@@ -1,7 +1,13 @@
 import { Challenge, Credential } from 'mppx'
 import { describe, expect, test, vi } from 'vitest'
 
-import { arbitrumUsdcRequest, btcRequest, makeChallenge, secretKey } from '../../test/vectors.js'
+import {
+  arbitrumUsdcRequest,
+  btcRequest,
+  makeChallenge,
+  makeCredentialHeader,
+  secretKey,
+} from '../../test/vectors.js'
 import type * as Types from '../Types.js'
 import { charge, resume } from './Charge.js'
 
@@ -463,6 +469,113 @@ describe('resume(): a paid request is sent again while the server answers 5xx', 
     const { fetch, sent } = scripted(...responses)
     expect((await resume(fetch, { attempts: 3, delayMs: 1 })(URL_, paid)).status).toBe(503)
     expect(sent).toHaveLength(3)
+  })
+
+  describe('how long it keeps presenting', () => {
+    /** A credential whose deposit can settle for four more minutes: deadline in 60 s, estimate 120 s, a minute of slack. */
+    const settling = (depositDeadline = new Date(Date.now() + 60_000).toISOString()) => ({
+      headers: {
+        authorization: makeCredentialHeader(
+          makeChallenge({
+            ...arbitrumUsdcRequest,
+            methodDetails: {
+              ...arbitrumUsdcRequest.methodDetails,
+              depositDeadline,
+            },
+          }),
+          { hash: HASH },
+        ),
+      },
+    })
+    const HOUR = 3_600_000
+
+    /** Runs resume() against a server that always answers `status`, on fake timers. */
+    async function against(status: number, init: RequestInit, options?: resume.Options) {
+      const state = { sent: 0, done: false }
+      const fetch = (async () => {
+        state.sent++
+        return new Response(null, { status })
+      }) as typeof globalThis.fetch
+      void resume(fetch, options)(URL_, init).then(() => {
+        state.done = true
+      })
+      return state
+    }
+
+    test('by default, for as long as the deposit can still settle', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling())
+        await vi.advanceTimersByTimeAsync(230_000)
+        expect(state.done).toBe(false)
+        expect(state.sent).toBeGreaterThan(40) // one attempt every 5 seconds
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a plain 500 gets the 10 attempts only, even while the deposit can still settle', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(500, settling())
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 10, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('a deadline the server sets cannot outlast the ceiling the client sets', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling('2099-01-01T00:00:00.000Z'), {
+          maxDurationMs: 100_000,
+        })
+        await vi.advanceTimersByTimeAsync(90_000)
+        expect(state.done).toBe(false)
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('that ceiling is 4 hours by default', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling('2099-01-01T00:00:00.000Z'))
+        await vi.advanceTimersByTimeAsync(4 * HOUR - 60_000)
+        expect(state.done).toBe(false)
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state.done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('10 attempts for a credential that names no deposit deadline', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, paid)
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 10, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('an explicit `attempts` is a hard cap, whatever the deadline', async () => {
+      vi.useFakeTimers()
+      try {
+        const state = await against(503, settling(), { attempts: 3 })
+        await vi.advanceTimersByTimeAsync(120_000)
+        expect(state).toEqual({ sent: 3, done: true })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
   })
 
   test('a request without a Payment credential is sent once', async () => {

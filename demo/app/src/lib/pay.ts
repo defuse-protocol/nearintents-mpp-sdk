@@ -80,8 +80,8 @@ export async function probe(
 
 // While a deposit is still settling the server answers 503 or 504; resume()
 // presents the same credential again instead of starting a second purchase.
-// 120 attempts is about 100 minutes: long enough for a Bitcoin deposit.
-const send = resume(globalThis.fetch, { attempts: 120 })
+// It keeps going for as long as the deposit can still settle (hours for Bitcoin).
+const send = resume()
 
 // One client for the page: its method remembers the deposits each wallet made,
 // so a retry re-presents a deposit instead of paying its address again.

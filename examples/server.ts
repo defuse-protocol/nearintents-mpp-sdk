@@ -89,7 +89,7 @@ const btc = Mppx.create({
       description: 'Premium data (pay with native BTC)',
       // Slow-finality origin: the 45-minute window is set on the route below,
       // and the deposit may still arrive for an hour after it. A request is
-      // held for 45 seconds at most; the client presents the same credential
+      // held for 25 seconds at most; the client presents the same credential
       // again on 504 (see `nearintents.resume()` in examples/client.ts).
       quoteDeadlineBuffer: 60 * 60,
       onEvent: logEvent('premium-btc'),

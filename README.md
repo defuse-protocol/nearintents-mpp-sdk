@@ -62,11 +62,14 @@ const response = await mppx.fetch('https://api.example.com/paid-resource')
 purchase that answered 503 or 504.** While a deposit is still settling the
 server answers 503 or 504 and consumes nothing. A new `mppx.fetch()` for the
 resource is a new purchase: it is given a new deposit address and pays a
-second time. `resume()` sends the same credential again until the answer is
-final (`attempts`, `delayMs` and `maxDelayMs` bound it; size `attempts` to the
-origin chain: the default of 10 is about 8 minutes, a Bitcoin deposit needs
-about 100). Aborting the request's `signal` ends it at once. If it gives up,
-keep the credential: it is the only way to redeem that deposit.
+second time. `resume()` sends the same credential again while the answer is
+503 or 504, for as long as the deposit can still settle: until the challenge's
+deposit deadline plus its time estimate (about 20 minutes for the Arbitrum
+example, about 2 hours for the Bitcoin one), and never longer than
+`maxDurationMs` (4 hours by default), which a server cannot extend. Any other
+5xx gets 10 attempts. `attempts` sets a hard cap instead, and aborting the
+request's `signal` ends it at once. If it returns a 5xx, keep the credential:
+it is the only way to redeem that deposit.
 
 Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. To
 present the hash of a deposit you sent yourself, keep the 402 you paid and
@@ -213,13 +216,18 @@ invocation, then polls a separately funded deposit in a second invocation.
   deposit. Backend aggregation of several deposits that reach `SUCCESS` is
   honored: any one of the observed origin-chain tx hashes is accepted.
 - **Slow settlements.** `verify` holds the connection for at most
-  `settlementTimeout` seconds (45 by default), then answers **504**; backend
+  `settlementTimeout` seconds (25 by default), then answers **504**; backend
   unavailability answers **503**, never `verification-failed`. Both carry
-  `Retry-After`, consume nothing, and mean "present the same credential
-  again": that is what `nearintents.resume()` does on the client. Keep
+  `Retry-After` (5 to 60 seconds, growing with the challenge's time estimate,
+  so a slow origin is polled less often), consume nothing, and mean "present
+  the same credential again": that is what `nearintents.resume()` does on the
+  client. Keep
   `settlementTimeout` below the timeout of any proxy in front of the server,
-  so that the server, not the proxy, ends the request. A request for a
-  deposit that another request is already settling also answers 504.
+  so that the server, not the proxy, ends the request: a response the proxy
+  cuts off after the deposit settled is lost, and the credential is then
+  refused. The default fits under the common 30-second limit (Heroku, AWS API
+  Gateway); lower it where the limit is shorter. A request for a deposit that
+  another request is already settling also answers 504.
 - **Refused credentials.** A credential whose challenge is forged, was issued
   for other terms or another realm, is settled, or is past its redemption
   bound is answered `invalid-challenge`. That 402 carries an unpayable
