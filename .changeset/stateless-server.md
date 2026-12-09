@@ -1,0 +1,50 @@
+---
+'@defuse-protocol/nearintents-mpp-sdk': minor
+---
+
+The server method is rewritten around a stateless design. **Breaking for every
+server, and for clients that present the hash of a deposit they sent
+themselves.**
+
+Server (`nearintents.charge`):
+
+- Every request without a credential mints its own 1Click quote and deposit
+  address. Nothing is cached or stored when a challenge is issued, and two
+  requesters are never given the same deposit address.
+- A credential is honoured only when its echoed challenge was signed by this
+  server, under this realm, for this route's terms, and is less than 24 h past
+  its deposit deadline, which is now signed into the request as
+  `methodDetails.depositDeadline`. Anything else is answered
+  `invalid-challenge` with an unpayable placeholder challenge. Challenges
+  issued by 0.5.x are refused: upgrade while no payment is in flight.
+- One receipt per deposit address: a final outcome takes an atomic settled
+  marker, and the in-flight claim is held on the deposit address. A request
+  for an address that is being settled answers 504.
+- `INCOMPLETE_DEPOSIT` is no longer final: it answers `payment-insufficient`
+  and settles nothing, so the same credential redeems after a top-up.
+- New parameters: `secretKey` (a string or an array; default
+  `MPP_SECRET_KEY`) and `realm`, which must match what `Mppx.create()` uses.
+  `store` and `amountOut` are now required. Removed: `expiresWindow`,
+  `storeKeyPrefix`, the `quote.reused` event, and the exported record types
+  `DepositState`, `HashState`, `QuotePointer` and `StoreItemMap`.
+- `verify` holds a request for 45 seconds by default. 503 and 504 answers
+  carry `Retry-After`. A 1Click outage or 429 while quoting answers 503
+  instead of an unhandled error. A replayed hash or deposit address answers
+  `invalid-challenge`.
+- Events: `settlement.terminal` carries `swapped`; `quote.minted` carries the
+  1Click asset ids and reports the deposit deadline. Token list entries marked
+  `(DEPRECATED)` are never used.
+
+Client:
+
+- New `nearintents.resume()`: a fetch wrapper that presents the same
+  credential again while the server answers 5xx. Use it as the mppx client's
+  `fetch`. After a 503 or 504, a new `mppx.fetch()` is a new purchase at a new
+  deposit address.
+- A deposit you sent yourself has to be presented against the 402 you paid:
+  `mppx.createCredential(response, { hash })`. `context.hash` is now presented
+  after `expires` too, since presenting moves no funds.
+
+Deployment: use a durable store shared by every instance (it is what prevents
+a second delivery) and put a rate limiter in front of paid routes (every
+request without a credential costs one 1Click quote).

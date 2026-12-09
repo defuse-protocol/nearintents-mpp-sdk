@@ -3,7 +3,7 @@ import { describe, expect, test, vi } from 'vitest'
 
 import { arbitrumUsdcRequest, btcRequest, makeChallenge, secretKey } from '../../test/vectors.js'
 import type * as Types from '../Types.js'
-import { charge } from './Charge.js'
+import { charge, resume } from './Charge.js'
 
 const HASH = '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a'
 
@@ -404,6 +404,83 @@ describe('each deposit address is paid at most once', () => {
       vi.advanceTimersByTime(expiresIn + day + 1000)
       await createCredential(method, makeChallenge(arbitrumUsdcRequest))
       expect(sent).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('resume(): a paid request is sent again while the server answers 5xx', () => {
+  const URL_ = 'https://api.example.com/resource'
+  const paid = { headers: { authorization: 'Payment abc' } }
+
+  /** A fetch that answers with `responses` in order, recording what it was sent. */
+  function scripted(...responses: Response[]) {
+    const sent: (string | null)[] = []
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(new Request(input, init).headers.get('authorization'))
+      return responses.shift() ?? new Response('ok')
+    }) as typeof globalThis.fetch
+    return { fetch, sent }
+  }
+
+  test('the same credential is presented until the answer is not a 5xx', async () => {
+    const { fetch, sent } = scripted(
+      new Response(null, { status: 504 }),
+      new Response(null, { status: 503 }),
+    )
+    const response = await resume(fetch, { delayMs: 1 })(URL_, paid)
+    expect(response.status).toBe(200)
+    expect(sent).toEqual(['Payment abc', 'Payment abc', 'Payment abc'])
+  })
+
+  test('a 402 is an answer, not something to wait out', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 402 }))
+    expect((await resume(fetch, { delayMs: 1 })(URL_, paid)).status).toBe(402)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('it gives up after `attempts` and returns the last answer', async () => {
+    const responses = [1, 2, 3, 4].map(() => new Response(null, { status: 503 }))
+    const { fetch, sent } = scripted(...responses)
+    expect((await resume(fetch, { attempts: 3, delayMs: 1 })(URL_, paid)).status).toBe(503)
+    expect(sent).toHaveLength(3)
+  })
+
+  test('a request without a Payment credential is sent once', async () => {
+    const { fetch, sent } = scripted(new Response(null, { status: 503 }))
+    expect((await resume(fetch, { delayMs: 1 })(URL_)).status).toBe(503)
+    expect(
+      (await resume(fetch, { delayMs: 1 })(URL_, { headers: { authorization: 'Bearer x' } }))
+        .status,
+    ).toBe(200)
+    expect(sent).toHaveLength(2)
+  })
+
+  test('a credential on a Request object or in Payment-Authorization counts', async () => {
+    const first = scripted(new Response(null, { status: 503 }))
+    await resume(first.fetch, { delayMs: 1 })(new Request(URL_, paid))
+    expect(first.sent).toHaveLength(2)
+
+    const second = scripted(new Response(null, { status: 503 }))
+    await resume(second.fetch, { delayMs: 1 })(URL_, {
+      headers: { 'payment-authorization': 'Payment abc' },
+    })
+    expect(second.sent).toHaveLength(2)
+  })
+
+  test('it waits as long as Retry-After asks', async () => {
+    vi.useFakeTimers()
+    try {
+      const { fetch, sent } = scripted(
+        new Response(null, { status: 503, headers: { 'retry-after': '7' } }),
+      )
+      const pending = resume(fetch, { delayMs: 1 })(URL_, paid)
+      await vi.advanceTimersByTimeAsync(6_900)
+      expect(sent).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(sent).toHaveLength(2)
+      expect((await pending).status).toBe(200)
     } finally {
       vi.useRealTimers()
     }

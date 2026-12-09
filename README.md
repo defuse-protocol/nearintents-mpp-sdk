@@ -11,11 +11,12 @@ any supported chain, merchants receive an exact amount on theirs. Extends
 Server (see [`src/server/Charge.ts`](src/server/Charge.ts) for all options):
 
 ```ts
+import { Store } from 'mppx'
 import { Mppx } from 'mppx/server'
 import { nearintents } from '@defuse-protocol/nearintents-mpp-sdk/server'
 
+// Mppx.create() and nearintents.charge() both read the HMAC key from MPP_SECRET_KEY.
 const mppx = Mppx.create({
-  secretKey: process.env.MPP_SECRET_KEY!,
   methods: [
     nearintents.charge({
       originAsset: 'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
@@ -24,11 +25,16 @@ const mppx = Mppx.create({
       refundTo: '0x2527…C317', // merchant origin-chain refund address
       amountOut: '1000000', // exact amount the merchant receives (EXACT_OUTPUT)
       oneClick: { jwt: process.env.ONE_CLICK_JWT },
-      // production: store: Store.redis(client) — replay protection needs an atomic store
+      store: Store.redis(client), // durable and shared by every instance
     }),
   ],
 })
 ```
+
+Three things the server method needs from its deployment (details under
+[Operational notes](#operational-notes)): the **same secret key and realm as
+`Mppx.create()`**, a **durable store shared by every instance**, and a **rate
+limiter in front of paid routes**.
 
 Client (`policy` as safety surface, the client pays before delivery):
 
@@ -37,6 +43,8 @@ import { Mppx } from 'mppx/client'
 import { nearintents } from '@defuse-protocol/nearintents-mpp-sdk/client'
 
 const mppx = Mppx.create({
+  // Presents the same credential again while the server answers 503/504.
+  fetch: nearintents.resume(),
   methods: [
     nearintents.charge({
       walletClient, // viem WalletClient (+ public actions) for eip155 origins
@@ -50,8 +58,36 @@ const mppx = Mppx.create({
 const response = await mppx.fetch('https://api.example.com/paid-resource')
 ```
 
-Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback or present
-an already-broadcast tx hash as `context.hash`.
+**Use `nearintents.resume()`, and never call `mppx.fetch()` again for a
+purchase that answered 503 or 504.** While a deposit is still settling the
+server answers 503 or 504 and consumes nothing. A new `mppx.fetch()` for the
+resource is a new purchase: it is given a new deposit address and pays a
+second time. `resume()` sends the same credential again until the answer is
+final (`attempts` and `delayMs` bound it; size them to the origin chain).
+
+Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. To
+present the hash of a deposit you sent yourself, keep the 402 you paid and
+build the credential for that challenge. Every 402 carries its own deposit
+address, so `mppx.fetch(url, { context: { hash } })` would present the hash
+against a different address:
+
+```ts
+import { Challenge, Credential } from 'mppx'
+
+const paymentRequired = await fetch(url) // 402: shows the address to pay
+// …check its terms, send the deposit, wait for it to confirm…
+const authorization = Credential.serialize(
+  Credential.from({
+    challenge: Challenge.fromResponse(paymentRequired),
+    payload: { type: 'hash', hash },
+  }),
+)
+const response = await nearintents.resume()(url, { headers: { authorization } })
+```
+
+A hash presented after `expires` is answered `payment-expired` with a
+challenge for the same address; build the credential again from that
+response ([`examples/client.ts`](examples/client.ts) shows the loop).
 
 A `policy` is **strongly recommended for any autonomous payer.** The client
 always schema-validates the challenge and refuses to pay past `expires`, but
@@ -94,20 +130,22 @@ production shape; the root [`Dockerfile`](Dockerfile) packages it).
 
 [`examples/server.ts`](examples/server.ts) is a two-route merchant (Arbitrum
 USDC origin with a 5-minute window, native BTC origin with a 45-minute
-window); [`examples/client.ts`](examples/client.ts) pays it — or dry-runs,
-printing the decoded challenge, when no key/hash is provided.
+window); [`examples/client.ts`](examples/client.ts) prints the decoded
+challenge and pays it, or leaves without paying when it is given no key and no
+hash.
 
 ```sh
-cp .env.example .env            # add ONE_CLICK_JWT (and merchant addresses)
+cp .env.example .env            # the secret key and merchant addresses are required
 pnpm example:server             # http://localhost:8402
-pnpm example:client             # dry run: shows what /premium asks for
+pnpm example:client             # shows what /premium asks for, then asks for a hash
 pnpm example:client http://localhost:8402/premium-btc
 ```
 
 To execute a real payment (real funds!): set `PRIVATE_KEY` to a funded
 Arbitrum account and run `pnpm example:client`, or send the deposit yourself
-and re-run with `DEPOSIT_TX_HASH=0x…`. The client refuses anything beyond its
-configured `policy.maxAmountIn` caps.
+and paste its hash into the same run (a second run is given a new deposit
+address). The client refuses anything beyond its configured
+`policy.maxAmountIn` caps.
 
 For operator-only live 1Click smoke testing, `examples/live-oneclick-smoke.ts`
 can be run with `pnpm example:live-oneclick-smoke`. It refuses to contact the
@@ -128,44 +166,81 @@ invocation, then polls a separately funded deposit in a second invocation.
     (await payerRefundAddress(capturedRequest)) ?? MERCHANT_REFUND_ADDRESS,
   ```
 
-  Every distinct address mints its own executable quote and store record, so
-  never take it from an unauthenticated header without validation and rate
-  limiting. Payers pin it with `policy.expectedRefundTo`.
-- **Per-origin expiry.** Size `expiresWindow` (and the mppx route `expires`)
-  to the origin chain: minutes for fast chains, 45–60 minutes for Bitcoin.
-  The example server creates the route handler per request so the absolute
-  mppx `expires` becomes a rolling window. **`charge({ expiresWindow })` MUST
-  equal the `expires` you pass to `mppx.charge({ expires })`** — mppx computes
-  the challenge `expires` before this method can read it, so the coupling is
-  manual. Setting the route `expires` *larger* than `expiresWindow` can make a
-  challenge advertise an `expires` past the quote deadline; a client depositing
-  just before it is refunded instead of swapped (recoverable, but wasteful).
-  The example/demo servers keep the two in lock-step.
-- **Under-deposits are terminal.** If a deposit lands below
-  `methodDetails.minAmountIn`, 1Click reports `INCOMPLETE_DEPOSIT`, which this
-  method treats as a terminal outcome (per spec §Settlement): the deposit is
-  refunded to `refundTo`, the credential is consumed, and the client recovers
-  with a fresh challenge — it does **not** hold the quote open waiting for a
-  top-up (that is async-delivery territory, out of scope here). Backend
-  aggregation of multiple deposits that reach `SUCCESS` *is* honored: any one
-  of the observed origin-chain tx hashes is accepted as the credential.
-- **Slow settlements.** `verify` holds the connection at most
-  `settlementTimeout` seconds, then returns **504** with a problem body —
-  the credential is *not* consumed and the client re-presents the same
-  credential later (the deposit keeps settling in the background). Backend
-  unavailability returns **503**, never `verification-failed`. Long-running
-  origins can layer a `202 Accepted`/webhook pattern on top; that is out of
-  scope for this package.
-- **After a failed settlement** the immediate 402 echoes the spent challenge
-  (mppx computes the retry challenge before `verify` runs); the client's next
-  request receives a fresh quote. Conformant clients re-request on 402.
+  The resolved address is signed into the challenge. Never take it from an
+  unauthenticated header without validation. Payers pin it with
+  `policy.expectedRefundTo`.
+- **One quote per request: a rate limiter is mandatory.** Every request
+  without a credential mints its own 1Click quote and deposit address, and
+  nothing is stored for it. That costs one quote call per 402 (1Click allows
+  about 20 per second per egress IP) and adds its latency to each 402. Put a
+  rate limiter in front of paid routes. While 1Click is down or throttling,
+  the route answers 503 instead of a challenge.
+- **The store is a security requirement.** State exists only for presented
+  deposits: an in-flight claim and a settled marker per deposit address, and
+  a marker per consumed hash. The settled marker is the only barrier against
+  a second delivery. On a wiped store, or on an instance with a store of its
+  own, a credential that was already served is served again until its
+  redemption bound (24 h after its deposit deadline). Use a durable store
+  shared by every instance; `Store.memory()` is for tests and single-process
+  development.
+- **One secret, one realm.** The method authenticates every echoed challenge
+  itself, with the key and realm `Mppx.create()` uses. Both read
+  `MPP_SECRET_KEY` (and `MPP_REALM`) from the environment by default. If you
+  pass `secretKey` or `realm` to `Mppx.create()`, pass the same value to
+  `nearintents.charge()`: with a different key or realm every credential is
+  refused after the payer has paid. `secretKey` accepts an array while a key
+  is being rotated.
+- **Per-origin expiry.** Size the mppx route `expires` to the origin chain:
+  minutes for fast chains, 45–60 minutes for Bitcoin. The example server
+  creates the route handler per request so the absolute mppx `expires`
+  becomes a rolling window. The deposit deadline requested from 1Click is
+  `expires` plus `quoteDeadlineBuffer` (15 minutes by default); it is signed
+  into the challenge as `methodDetails.depositDeadline`, and a deposit that
+  arrives after it is refunded by 1Click.
+- **Late presentation.** A deposit made in time can be presented until 24 h
+  after its deposit deadline. Past `expires` the server answers
+  `payment-expired` with a challenge for the same address; the client presents
+  the same hash on it (the SDK client does this within one `fetch`).
+- **Under-deposits are not final.** If a deposit lands below
+  `methodDetails.minAmountIn`, 1Click reports `INCOMPLETE_DEPOSIT` and still
+  accepts a top-up until the deposit deadline. The server answers
+  `payment-insufficient` and settles nothing, so the same credential redeems
+  once the address is topped up; after the deadline 1Click refunds the
+  deposit. Backend aggregation of several deposits that reach `SUCCESS` is
+  honored: any one of the observed origin-chain tx hashes is accepted.
+- **Slow settlements.** `verify` holds the connection for at most
+  `settlementTimeout` seconds (45 by default), then answers **504**; backend
+  unavailability answers **503**, never `verification-failed`. Both carry
+  `Retry-After`, consume nothing, and mean "present the same credential
+  again": that is what `nearintents.resume()` does on the client. Keep
+  `settlementTimeout` below the timeout of any proxy in front of the server,
+  so that the server, not the proxy, ends the request. A request for a
+  deposit that another request is already settling also answers 504.
+- **Refused credentials.** A credential whose challenge is forged, was issued
+  for other terms or another realm, is settled, or is past its redemption
+  bound is answered `invalid-challenge`. That 402 carries an unpayable
+  placeholder challenge (amount `0`, recipient `unavailable`), not a fresh
+  quote: the client asks for the resource again without a credential.
+- **After a failed settlement** the immediate 402 repeats the spent address
+  (mppx computes the retry challenge before `verify` runs). The SDK client
+  never pays an address twice: it presents its hash again, is answered
+  `invalid-challenge`, and its next request gets a fresh quote.
+- **Known limits.** A response lost after a successful settlement is not
+  delivered again: the deposit is settled, and the same credential is then
+  refused (the receipt is not stored, because serving it again would replay
+  the resource). A real deposit that 1Click never lists among the observed
+  transactions cannot be redeemed.
+- **Upgrading from 0.5.x.** Challenges issued by 0.5.x carry no
+  `depositDeadline` and are refused; deploy when no payment is in flight.
+  `expiresWindow` and `storeKeyPrefix` are gone, `store` and `amountOut` are
+  required, and the server needs the secret key (see above).
 - **Trust model.** Settlement is not trustless: for the duration of the swap
   the deposit is custodied by the NEAR Intents settlement system
   (`methodDetails.settlementBackend: "near-intents"`), which either delivers
   the destination asset to the merchant or refunds the deposit. Comparable to
   entrusting a payment processor with a transfer; agents applying per-method
   risk policies can key off the `method` and `settlementBackend` fields.  
-- **Idempotency.** Hash claims and terminal consumption are atomic when the
+- **Idempotency.** Settlement is atomic per deposit address when the
   configured store is atomic. The application still owns `Idempotency-Key`
   handling for protected POST side effects; do not treat payment replay
   protection as response-body idempotency.
@@ -178,20 +253,24 @@ layers:
 ```ts
 const method = nearintents.charge({
   // in-flight settlement progress (structured events → your logger):
-  // quote.minted / quote.reused / deposit.submitted / settlement.status /
+  // quote.minted / deposit.submitted / settlement.status /
   // settlement.terminal / settlement.suspended / receipt.issued
   onEvent: (event) => logger.info(event),
   /* … */
 })
 
-const mppx = Mppx.create({ secretKey, methods: [method] })
+const mppx = Mppx.create({ methods: [method] })
 // outcome-level events, from mppx itself:
 mppx.on('payment.success', ({ receipt }) => logger.info(receipt))
 mppx.on('payment.failed', ({ error }) => logger.warn(error.type, error.message))
 ```
 
 `settlement.suspended` (backend unavailable / settlement timeout) means the
-credential was **not** consumed and the client will re-present it. The
+credential was **not** consumed and the client will re-present it.
+`settlement.terminal` carries `swapped`: on a `SUCCESS` with `swapped: false`
+1Click kept the deposit without paying the merchant, and no receipt is issued.
+`quote.minted` reports the 1Click asset ids the configured assets resolved to.
+The
 example and demo servers wire `onEvent` to the console, so `pnpm
 example:server` shows each payment progressing live. Everything the events
 carry (deposit addresses, tx hashes) is public on-chain data.
@@ -200,8 +279,9 @@ carry (deposit addresses, tx hashes) is public on-chain data.
 
 The spec's server steps 7 ("verify deposit") and 8 ("submit + await swap
 finality") are implemented *inside* the method's `verify()`. Merchants never
-call them directly, and the safety rails (atomic in-flight hash claim,
-consume-on-terminal, release-on-5xx) live in that sequence. This package uses
+call them directly, and the safety rails (an in-flight claim per deposit
+address, an atomic settled marker, consume-on-terminal, release-on-5xx) live
+in that sequence. This package uses
 **status observation** (spec §Verification step 3, second mode): 1Click
 detecting a qualifying deposit *is* the origin-chain verification, and on
 `SUCCESS` the presented `payload.hash` must appear among the backend's
@@ -235,6 +315,21 @@ primitives from the spec's examples.
   full evidence answers 503, and the same credential can be presented again.
 - The receipt `reference` is the destination-chain transaction hash, or the
   NEAR intent hash when 1Click reports none.
+- The in-flight claim is taken on the deposit address, not on `payload.hash`:
+  the address is the single-use resource, and one receipt is issued per
+  address. A request for an address that is being settled answers 504
+  (present again), not a 402. The hash is still consumed on a terminal
+  outcome, for as long as a challenge for that deposit can be redeemed.
+- `INCOMPLETE_DEPOSIT` is not terminal: 1Click accepts a top-up until the
+  deposit deadline, so nothing is settled or consumed.
+- `methodDetails.depositDeadline` (ISO 8601) is an added, optional request
+  field: the deadline 1Click enforces for the deposit. The server redeems a
+  challenge until 24 h after it and refuses a challenge without it.
+- A refused credential is answered with an unpayable placeholder challenge
+  rather than a fresh one, because the server mints a quote only for a request
+  without a credential.
+- The 1Click token list is not unique per asset; an entry marked
+  `(DEPRECATED)` is never used.
 
 ## Development
 

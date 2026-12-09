@@ -27,10 +27,10 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 - `src/Methods.ts` — the shared `Method.from` definition (`nearintents`/`charge`)
 - `src/Errors.ts` — method-specific MPP problem types (`settlement-failed`)
 - `src/internal/OneClick.ts` — 1Click settlement core (quote/depositSubmit/status/poll, CAIP-19 ↔ 1Click asset mapping, terminal/error mapping)
-- `src/server/Charge.ts` — server `charge()`: quote mint + cache (early refresh), credential-path store resolution, stableBinding, verify (atomic in-flight claim → status-observation deposit confirmation → poll to terminal → extended receipt / mapped problem)
-- `src/client/Charge.ts` — client `charge()`: schema + expires + policy assertions, hash credential, built-in EVM broadcast (`walletClient`), `sendDeposit` for non-EVM origins
+- `src/server/Charge.ts` — server `charge()`, stateless at issue time: `mint()` (one wet quote per credential-less request, nothing stored), `redeemable()` (authenticates an echoed challenge: HMAC, realm, route terms, deposit-deadline bound, not settled), route-static stableBinding, verify (in-flight claim per deposit address → status-observation deposit confirmation → poll to terminal → atomic settled marker → extended receipt / mapped problem)
+- `src/client/Charge.ts` — client `charge()`: schema + expires + policy assertions, hash credential, built-in EVM broadcast (`walletClient`), `sendDeposit` for non-EVM origins; `resume()`: a fetch wrapper that presents the same credential again while the server answers 5xx
 - `test/` — mock 1Click server (`OneClickMock.ts`), wire-vector fixtures, e2e
-- `examples/` — two-origin merchant server (`server.ts`: Arbitrum 5-min + BTC 45-min windows, rolling expires via per-request route creation) and paying client (`client.ts`: dry-run / `DEPOSIT_TX_HASH` / `PRIVATE_KEY`-viem modes); run with `pnpm example:server` / `example:client` (env in `.env`)
+- `examples/` — two-origin merchant server (`server.ts`: Arbitrum 5-min + BTC 45-min windows, rolling expires via per-request route creation) and paying client (`client.ts`: prints the challenge, then pays it with `PRIVATE_KEY` via viem or with a deposit hash typed into the same run); run with `pnpm example:server` / `example:client` (env in `.env`)
 - `demo/` — browser storefront: `demo/server` (paid modules + static serving; the deployable reference endpoint, see root `Dockerfile`) and `demo/app` (Vite React **workspace package** — declared in `pnpm-workspace.yaml` — running the real client in-browser: injected-wallet EVM path + manual-hash path). `pnpm demo:server` / `demo:app` / `demo:build`. Note: pnpm's default 24h release-age gate excludes `mppx` (`minimumReleaseAgeExclude`) because we adopt its releases same-day.
 
 ## Hard constraints (verified upstream — do not rediscover)
@@ -43,21 +43,40 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    shipped on 2026-07-07.) mppx is an exact-pinned peer dep (pre-1.0 churn);
    bump devDependency and peerDependency together.
 2. **Challenge `expires` is route-static in mppx** (computed before the
-   `request` hook runs; the hook cannot set it). The quote cache must refresh
-   early: treat a cached quote as stale once `now + expiresWindow >
-   quoteDeadline` so `expires` always precedes the active quote's deadline.
-3. **The `request` hook runs on both challenge and credential requests.** On
-   credential-bearing requests, resolve the quote from the echoed challenge
-   (store lookup keyed by deposit address) — never mint a new quote there.
-4. **`stableBinding`** binds `recipient` (deposit address) + `amount` +
-   `currency` + `methodDetails.originNetwork`. A rotated quote then yields a
-   binding mismatch → 402 with a fresh challenge = the spec's client-recovery
-   flow, for free.
-5. **Replay protection:** claim `payload.hash` in-flight atomically via
-   `AtomicStore.update` (mirror tempo's `markHashUsed`); permanently consume
-   only on a terminal settlement state; give in-flight claims a TTL lease
-   (≈ expires + timeEstimate + margin) so a crashed settlement never strands a
-   legitimate retry. Requires an atomic store (memory dev / redis prod).
+   `request` hook runs; the hook cannot set it, and on a credential request it
+   is handed the *echoed* `expires`). So every credential-less request mints
+   its own quote with deadline = `expires` + `quoteDeadlineBuffer`, nothing is
+   cached or stored, and the deadline is signed into the request as
+   `methodDetails.depositDeadline`. mppx stamps a fresh `expires` on every
+   retry challenge, so a bound on redemption must never be derived from
+   `expires`: it is `depositDeadline` + 24 h.
+3. **The `request` hook runs on both challenge and credential requests, before
+   mppx's own HMAC check, and mppx signs whatever it returns.** On a
+   credential request the hook returns the echoed request only after
+   `redeemable()` passes (`Challenge.verify` with the secret key, the serving
+   realm, this route's static terms, not the placeholder, within the bound,
+   address not settled); otherwise it throws `InvalidChallengeError` and mppx
+   answers with the unpayable placeholder. Never mint there, never return
+   terms this server did not sign. The hook is given neither the key nor the
+   realm: `charge()` takes `secretKey` (default `MPP_SECRET_KEY`) and `realm`
+   and resolves the realm as mppx does. `realmVariables` mirrors mppx's
+   `internal/env.js`: re-check it on every mppx bump.
+4. **`stableBinding`** returns route-static terms only (`currency`,
+   `destinationAsset`, `destinationRecipient`, `amountOut`); placeholder values
+   would break multi-offer dispatch. The quote-specific terms (`recipient`,
+   `amount`, `refundTo`, `depositDeadline`) are bound by the challenge HMAC,
+   which `redeemable()` verifies.
+5. **Replay protection is three mppx claim markers**, written only for
+   presented deposits (`Store.tryClaim` / `releaseClaim`, never hand-rolled):
+   an owned in-flight claim per deposit address (lease ≈ settlementTimeout +
+   60 s, released in `finally`), an atomic **settled** marker per deposit
+   address taken on a final outcome (the only winner gets the receipt or the
+   terminal error), and a consumed-hash marker. Nothing after the settled
+   marker may throw for bookkeeping reasons. `INCOMPLETE_DEPOSIT`, a
+   partial-evidence `SUCCESS`, an unlisted hash, an outage and a timeout settle
+   nothing. The store must be atomic, durable and shared by every instance:
+   without the settled marker a served credential is served again until its
+   redemption bound.
 6. **Never re-implement mppx core primitives** (challenge HMAC binding, JCS +
    base64url `request` encoding, credential/receipt codecs, middleware). Build
    test fixtures **through these APIs**, never by hand-encoding.
@@ -72,13 +91,16 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    per payer and method instance, re-presenting the first hash (also after a
    sent deposit whose confirmation wait failed) until 24 h after the latest
    challenge `expires` for that deposit; the server answers
-   `invalid-challenge`. mppx 0.17 clients then pay the fresh challenge in the
-   same fetch; mppx ≥ 0.22 clients stop there and the caller's next request
-   gets a fresh quote (the cache pointer is dropped on terminal). Covered by
-   the client-fetch-loop tests. mppx ≥ 0.22.4 can rebuild the retry challenge
+   `invalid-challenge` (with the unpayable placeholder challenge). mppx ≥ 0.22
+   clients stop there and the caller's next request gets a fresh quote.
+   Covered by the client-fetch-loop tests. After a 503/504 the client must
+   present the SAME credential again (`resume()`); a new `mppx.fetch()` is a
+   new purchase at a new address. mppx ≥ 0.22.4 can rebuild the retry challenge
    after a failed `verify` (`rebuildChallengeOnFailure` on `Method.toServer`,
    which re-runs the `request` hook with a `null` credential). This method does
-   not set it, so the echo and the pay-once rule above still apply.
+   not set it, on purpose: it would mint and advertise a new address after
+   every error `verify` throws, including the no-payout `SUCCESS`,
+   `INCOMPLETE_DEPOSIT` and the retryable 503/504.
 9. **Refund ownership is resolved before the wet quote:** `refundTo` accepts a
    fixed address or a per-request resolver. Prefer authenticated payer context;
    the resolved address is included in quote identity + `stableBinding`, and
@@ -122,11 +144,14 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 - Wire uses CAIP-19; 1Click uses `nep141:…` asset ids. Mapping is token-list
   driven (`GET /v0/tokens`) in `internal/OneClick.ts`; compare CAIP-19 by
   parsed components (EVM addresses case-insensitively).
-- Error mapping: deposit below `minAmountIn` → `payment-insufficient`;
-  `FAILED`/`REFUNDED` after a verified deposit → `settlement-failed` (402 +
-  fresh challenge); deadline passed → `payment-expired`; 1Click/RPC
-  unavailable during a required check → **5xx, never `verification-failed`**,
-  and do not settle.
+- Error mapping: deposit below `minAmountIn` (`INCOMPLETE_DEPOSIT`) →
+  `payment-insufficient` with nothing settled (1Click accepts a top-up until
+  the deposit deadline); `FAILED`/`REFUNDED` after a verified deposit →
+  `settlement-failed` (the fresh quote comes with the next credential-less
+  request); challenge `expires` passed → `payment-expired` from mppx, with the
+  same address re-issued; 1Click unavailable or throttling, at quote time or
+  during a required check → **5xx with `Retry-After`, never
+  `verification-failed`**, and do not settle.
 
 ## Guardrails
 
@@ -156,10 +181,10 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 
 - Spec-conformance wire vectors pass (generated through mppx primitives; both
   example origins: Arbitrum USDC and native BTC).
-- Mock-1Click e2e green: success path; all four non-success terminals with
-  correct problem-type mapping and fresh-challenge recovery; replay +
-  concurrency invariants (same credential twice → exactly one settlement);
-  quote rotation → binding mismatch recovery.
+- Mock-1Click e2e green: success path; the non-success outcomes with correct
+  problem-type mapping and fresh-quote recovery; replay + concurrency
+  invariants (same credential twice → exactly one settlement); a refused
+  credential → `invalid-challenge` → fresh quote on the next request.
 - `Payment-Receipt` carries `challengeId`, `originTxHash`
   (+ `destinationNetwork`) per the spec's receipt table.
 - One real small-amount cross-chain payment via the example server (manual). ✓

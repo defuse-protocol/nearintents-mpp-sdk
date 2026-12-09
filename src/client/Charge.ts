@@ -368,3 +368,51 @@ class DepositUnconfirmedError extends Error {
     this.hash = hash
   }
 }
+
+/**
+ * Wraps a fetch so that a request carrying a Payment credential is sent
+ * again, unchanged, while the server answers 5xx. Pass it to the mppx client
+ * as its `fetch`:
+ *
+ * ```ts
+ * const mppx = Mppx.create({ fetch: nearintents.resume(), methods: [nearintents.charge(...)] })
+ * ```
+ *
+ * A `nearintents` server answers 503 or 504 while a paid deposit is still
+ * settling and consumes nothing, so the same credential stays good. Without
+ * this, the caller sees the 5xx, and a new `mppx.fetch()` for the resource
+ * starts a new purchase at a new deposit address: the payer pays twice.
+ * Size `attempts` to the origin chain: each attempt can be held for the
+ * server's `settlementTimeout` before the wait.
+ */
+export function resume(
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+  options: resume.Options = {},
+): typeof globalThis.fetch {
+  const { attempts = 10, delayMs = 5_000 } = options
+  return async (input, init) => {
+    const headers = new Headers(input instanceof Request ? input.headers : undefined)
+    for (const [name, value] of new Headers(init?.headers)) headers.set(name, value)
+    const paid =
+      headers.has('payment-authorization') ||
+      /(^|,)\s*Payment\s+\S/i.test(headers.get('authorization') ?? '')
+    for (let attempt = 1; ; attempt++) {
+      const response = await fetch(input instanceof Request ? input.clone() : input, init)
+      if (!paid || response.status < 500 || attempt >= attempts) return response
+      const retryAfter = Number(response.headers.get('retry-after'))
+      await response.body?.cancel().catch(() => undefined)
+      await new Promise((resolve) =>
+        setTimeout(resolve, retryAfter > 0 ? retryAfter * 1000 : delayMs),
+      )
+    }
+  }
+}
+
+export declare namespace resume {
+  type Options = {
+    /** Most times the request is sent in all. @default 10 */
+    attempts?: number | undefined
+    /** Wait between attempts when the response has no `Retry-After`, in milliseconds. @default 5000 */
+    delayMs?: number | undefined
+  }
+}

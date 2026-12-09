@@ -55,7 +55,8 @@ function useCountdown(expires: string | undefined): string {
   }, [])
   if (!expires) return '—'
   const remaining = Math.floor((new Date(expires).getTime() - now) / 1000)
-  if (remaining <= 0) return 'expired — get a fresh challenge'
+  if (remaining <= 0)
+    return 'expired — do not pay it now; a deposit already sent can still be submitted'
   return `${Math.floor(remaining / 60)}m ${remaining % 60}s`
 }
 
@@ -98,7 +99,8 @@ function ChallengePanel(props: {
       <h3>402 Payment Required</h3>
       <p className="muted">
         The server minted a single-use 1Click deposit address for this exact purchase. Send the
-        deposit on the origin chain, then present the transaction hash.
+        deposit on the origin chain, then present the transaction hash here. A fresh challenge is a
+        new purchase with a new address: do not ask for one after paying this one.
       </p>
       <div className="grid">
         <span>send</span>

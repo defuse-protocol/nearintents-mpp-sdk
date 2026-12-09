@@ -30,8 +30,10 @@ pnpm demo:build
 pnpm demo:server             # http://localhost:8402 (UI + API)
 ```
 
-For real payouts set `MERCHANT_RECIPIENT`, `REFUND_TO_ARB`, `REFUND_TO_BTC`,
-and `MPP_SECRET_KEY` in `.env` — the defaults are visibly placeholders.
+The server needs `MPP_SECRET_KEY`, `MERCHANT_RECIPIENT`, `REFUND_TO_ARB` and
+`REFUND_TO_BTC` in `.env` and refuses to start without them: there are no
+built-in defaults. The page pays the challenge it is showing; "Get fresh
+challenge" asks for a new one, with a new deposit address.
 
 ## Safety
 

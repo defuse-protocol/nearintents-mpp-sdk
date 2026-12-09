@@ -1,25 +1,26 @@
 /**
  * Example client for the `nearintents` payment method.
  *
- * Three ways to pay, picked automatically:
- * 1. DEPOSIT_TX_HASH set  — the deposit was already broadcast; present it.
- * 2. PRIVATE_KEY set      — broadcast the deposit on Arbitrum via viem, wait
- *                           for confirmation, then present the hash.
- * 3. Neither              — dry run: print the decoded challenge (what you
- *                           would have to pay) and exit. No funds move.
+ * It asks for the resource, prints the 402 challenge and pays THAT challenge:
+ * 1. PRIVATE_KEY set  — broadcasts the deposit on Arbitrum via viem, waits
+ *                       for confirmation, then presents the hash.
+ * 2. Otherwise        — asks for the hash of a deposit you send yourself.
+ *                       Press Enter instead to leave without paying (dry run).
+ *
+ * A deposit address belongs to one challenge: a second run is given a new
+ * address, so a hash has to be presented in the run that printed its address.
  *
  * Run:  pnpm example:client [url]           (default http://localhost:8402/premium)
- * Env:  DEPOSIT_TX_HASH   origin-chain tx hash of an already-sent deposit
- *       PRIVATE_KEY       0x… key of a funded Arbitrum account (REAL FUNDS)
+ * Env:  PRIVATE_KEY       0x… key of a funded Arbitrum account (REAL FUNDS)
  */
-import { Challenge, Receipt } from 'mppx'
+import { createInterface } from 'node:readline/promises'
+import { Challenge, Credential, Receipt } from 'mppx'
 import { Mppx } from 'mppx/client'
 
-import { charge } from '../src/client/Charge.js'
+import { charge, resume } from '../src/client/Charge.js'
 import type * as Types from '../src/Types.js'
 
 const url = process.argv[2] ?? 'http://localhost:8402/premium'
-const depositTxHash = process.env.DEPOSIT_TX_HASH
 const privateKey = process.env.PRIVATE_KEY
 
 const ARB_USDC = 'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'
@@ -51,34 +52,57 @@ const method = charge({
   },
 })
 
-const mppx = Mppx.create({ methods: [method], polyfill: false })
+// While a deposit is still settling the server answers 503 or 504. resume()
+// presents the same credential again; asking for the resource anew instead
+// would start a second purchase at a second deposit address.
+const send = resume()
+const mppx = Mppx.create({ fetch: send, methods: [method], polyfill: false })
 
-// Dry run: show what the server is asking for, without paying.
-if (!depositTxHash && !walletClient) {
-  const probe = await fetch(url)
-  if (probe.status !== 402) {
-    console.log(`No payment required (HTTP ${probe.status}):`, await probe.text())
-    process.exit(0)
-  }
-  const challenge = Challenge.fromResponse(probe)
-  const request = challenge.request as Types.ChargeRequest
-  console.log('402 challenge (dry run — set PRIVATE_KEY or DEPOSIT_TX_HASH to pay):')
-  console.log(`  send      ${request.amount} base units of`)
-  console.log(`            ${request.currency}`)
-  console.log(`  to        ${request.recipient}`)
-  console.log(`  memo      ${request.methodDetails.depositMemo ?? '(none)'}`)
-  console.log(`  expires   ${challenge.expires}`)
-  console.log(
-    `  merchant receives ${request.methodDetails.amountOut} of ${request.methodDetails.destinationAsset}`,
-  )
-  console.log(`  refunds go to ${request.methodDetails.refundTo}`)
+const paymentRequired = await fetch(url)
+if (paymentRequired.status !== 402) {
+  console.log(`No payment required (HTTP ${paymentRequired.status}):`, await paymentRequired.text())
   process.exit(0)
+}
+const challenge = Challenge.fromResponse(paymentRequired)
+const request = challenge.request as Types.ChargeRequest
+console.log('402 challenge:')
+console.log(`  send      ${request.amount} base units of`)
+console.log(`            ${request.currency}`)
+console.log(`  to        ${request.recipient}`)
+console.log(`  memo      ${request.methodDetails.depositMemo ?? '(none)'}`)
+console.log(`  expires   ${challenge.expires}`)
+console.log(
+  `  merchant receives ${request.methodDetails.amountOut} of ${request.methodDetails.destinationAsset}`,
+)
+console.log(`  refunds go to ${request.methodDetails.refundTo}`)
+
+let hash: string | undefined
+if (!walletClient) {
+  const prompt = createInterface({ input: process.stdin, output: process.stdout })
+  hash = (await prompt.question('Deposit tx hash (Enter to leave without paying): ')).trim()
+  prompt.close()
+  if (!hash) process.exit(0)
 }
 
 console.log(`Paying for ${url} …`)
-const response = await mppx.fetch(url, {
-  ...(depositTxHash && { context: { hash: depositTxHash } }),
-} as RequestInit)
+let response = paymentRequired
+// One more round only for a hash presented after `expires`: the server then
+// answers payment-expired with the same address under a fresh `expires`.
+for (let round = 0; round < 2; round++) {
+  const authorization = hash
+    ? // A deposit that was already sent is presented as is: mppx's client
+      // refuses to build a credential once `expires` has passed.
+      Credential.serialize(
+        Credential.from({
+          challenge: Challenge.fromResponse(response),
+          payload: { type: 'hash', hash },
+        }),
+      )
+    : await mppx.createCredential(response)
+  response = await send(url, { headers: { authorization } })
+  const problem = response.status === 402 ? await response.clone().json() : undefined
+  if (!String(problem?.type).endsWith('/payment-expired')) break
+}
 
 console.log(`HTTP ${response.status}`)
 console.log(await response.text())

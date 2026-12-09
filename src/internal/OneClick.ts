@@ -562,7 +562,7 @@ export function noPayout(result: StatusResult): boolean {
 
 /** The receipt `reference`: the destination-chain delivery tx hash, else the NEAR intent hash. */
 export function settlementReference(result: StatusResult): string | undefined {
-  return destinationTxHash(result) ?? result.swapDetails?.intentHashes?.[0]
+  return destinationTxHash(result) || result.swapDetails?.intentHashes?.[0] || undefined
 }
 
 /**
@@ -717,6 +717,9 @@ export function createAssetMap(tokens: TokenInfo[], config: Config = {}): AssetM
     if (!blockchainToCaip2.has(code)) blockchainToCaip2.set(code, caip2Id)
   }
 
+  // 1Click lists some assets twice; an entry marked deprecated never wins.
+  const live = tokens.filter((token) => !token.symbol.includes('(DEPRECATED)'))
+
   function blockchainOf(caip19Id: string): string | undefined {
     const chain = Types.chainOf(caip19Id)
     return Object.entries(networks).find(([caip2Id]) => Types.networkEqual(caip2Id, chain))?.[1]
@@ -731,12 +734,12 @@ export function createAssetMap(tokens: TokenInfo[], config: Config = {}): AssetM
     if (parsed.assetNamespace === 'slip44') {
       const coinType = nativeCoinTypes[blockchain]
       if (coinType === undefined || decoded !== String(coinType)) return undefined
-      return tokens.find((token) => token.blockchain === blockchain && !token.contractAddress)
+      return live.find((token) => token.blockchain === blockchain && !token.contractAddress)
     }
 
     const caseInsensitive = parsed.chain.namespace === 'eip155'
     const reference = caseInsensitive ? decoded.toLowerCase() : decoded
-    return tokens.find((token) => {
+    return live.find((token) => {
       if (token.blockchain !== blockchain || !token.contractAddress) return false
       const address = caseInsensitive ? token.contractAddress.toLowerCase() : token.contractAddress
       return address === reference
