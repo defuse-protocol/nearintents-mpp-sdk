@@ -53,6 +53,14 @@ const evmAddress = /^0x[0-9a-fA-F]{40}$/
  * ```
  */
 export function charge(parameters: charge.Parameters = {}) {
+  // The client pays before delivery, to an address and for an amount the
+  // server names, and it cannot authenticate a challenge. A client that
+  // broadcasts by itself therefore needs a cap on what a server can ask for.
+  if ((parameters.walletClient || parameters.sendDeposit) && !parameters.policy?.maxAmountIn)
+    throw new Error(
+      'nearintents-mpp-sdk: a client that pays by itself (walletClient or sendDeposit) needs policy.maxAmountIn: without a cap it pays whatever amount of whatever asset a server asks for.',
+    )
+
   // ponytail: in-memory and per instance; persist it if a client must survive restarts.
   const deposits = new Map<string, { hash: Promise<string>; until: number }>()
   let nextSweep = 0
@@ -90,6 +98,9 @@ export function charge(parameters: charge.Parameters = {}) {
       const hash = await (() => {
         if (context?.hash) return context.hash
         const pay = async () => {
+          // A wallet passed per request is not paid from without a cap either.
+          if ((parameters.sendDeposit || walletClient) && !parameters.policy?.maxAmountIn)
+            throw new PolicyError('no policy.maxAmountIn cap is configured for this client')
           // A deposit that arrives after the deadline 1Click enforces is
           // refunded, not swapped, whatever `expires` a re-issued challenge has.
           if (request.methodDetails.depositDeadline)
@@ -126,7 +137,8 @@ export function charge(parameters: charge.Parameters = {}) {
         deposits.set(key, entry)
         // Keep a sent deposit's hash; forget anything else so it can be retried.
         entry.hash.catch((error) => {
-          if (error instanceof DepositUnconfirmedError) entry.hash = Promise.resolve(error.hash)
+          if (error instanceof Errors.BroadcastOutcomeUnknownError)
+            entry.hash = Promise.resolve(error.transactionHash)
           else if (deposits.get(key) === entry) deposits.delete(key)
         })
         return entry.hash
@@ -165,7 +177,11 @@ export declare namespace charge {
     allowedCurrencies?: readonly string[] | undefined
     /**
      * Per-asset deposit caps in base units, keyed by CAIP-19 id. When set,
-     * a challenge whose `currency` has no entry is refused.
+     * a challenge whose `currency` has no entry is refused. Required for a
+     * client that pays by itself (`walletClient` or `sendDeposit`). A cap
+     * bounds each deposit, not their sum: one `fetch` can be asked to pay up
+     * to three times, so use an mppx `Budget` (`authorize`) for a cumulative
+     * limit.
      */
     maxAmountIn?: Record<string, string> | undefined
     /** Expected merchant destination leg; mismatches are refused. */
@@ -218,7 +234,11 @@ export declare namespace charge {
   }) => Promise<string>
 
   type Parameters = {
-    /** Payment policy asserted before every deposit. */
+    /**
+     * Payment policy asserted before every deposit. `maxAmountIn` is required
+     * when `walletClient` or `sendDeposit` is set, and for a wallet passed per
+     * request.
+     */
     policy?: Policy | undefined
     /**
      * Pays the origin-chain leg and resolves with the confirmed tx hash. Reject
@@ -351,26 +371,17 @@ async function broadcastEvmDeposit(
   try {
     receipt = await walletClient.waitForTransactionReceipt({ hash: hash as `0x${string}` })
   } catch (error) {
-    throw new DepositUnconfirmedError(hash, error)
+    // Sent, outcome unknown: mppx keeps counting it against the caller's
+    // spending limits, and the next challenge for this address presents it.
+    throw new Errors.BroadcastOutcomeUnknownError({
+      cause: error,
+      transactionHash: hash as `0x${string}`,
+    })
   }
   if (receipt.status && receipt.status !== 'success')
     throw new Error(`nearintents-mpp-sdk: deposit transaction ${hash} reverted.`)
   // A wallet speed-up mines a replacement under a new hash.
   return receipt.transactionHash ?? hash
-}
-
-/** @internal The deposit was broadcast, but waiting for its confirmation failed. */
-class DepositUnconfirmedError extends Error {
-  override readonly name = 'DepositUnconfirmedError'
-  readonly hash: string
-
-  constructor(hash: string, cause: unknown) {
-    super(
-      `nearintents-mpp-sdk: deposit ${hash} was broadcast but its confirmation failed; retrying presents it again.`,
-      { cause },
-    )
-    this.hash = hash
-  }
 }
 
 /**

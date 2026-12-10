@@ -1,4 +1,4 @@
-import { Challenge, Credential } from 'mppx'
+import { Challenge, Credential, Errors } from 'mppx'
 import { describe, expect, test, vi } from 'vitest'
 
 import {
@@ -12,6 +12,23 @@ import type * as Types from '../Types.js'
 import { charge, resume } from './Charge.js'
 
 const HASH = '0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a'
+
+/**
+ * A cap for every asset these tests pay with: a self-paying client is not
+ * built without one. It is above 2^256, so the refusals under test come from
+ * the checks they name, not from the cap.
+ */
+const anyAmount = (10n ** 80n).toString()
+const policy = {
+  maxAmountIn: {
+    [arbitrumUsdcRequest.currency]: anyAmount,
+    [btcRequest.currency]: anyAmount,
+    'eip155:1/slip44:60': anyAmount,
+    'eip155:42161/erc20:%30xaf88d065e77c8cc2239327c5edb3a432268e5831': anyAmount,
+    'eip155:42161/erc721:0xaf88d065e77c8cC2239327C5EDb3A432268e5831': anyAmount,
+    'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e58310': anyAmount,
+  },
+}
 
 function createCredential(
   method: ReturnType<typeof charge>,
@@ -90,7 +107,9 @@ describe('createCredential with context.hash (bring-your-own-broadcast)', () => 
     // A re-issued challenge: `expires` is fresh, the deadline 1Click enforces is not.
     const challenge = makeChallenge(request)
     const sendDeposit = vi.fn(async () => HASH)
-    await expect(createCredential(charge({ sendDeposit }), challenge)).rejects.toThrow(/expired/i)
+    await expect(createCredential(charge({ sendDeposit, policy }), challenge)).rejects.toThrow(
+      /expired/i,
+    )
     expect(sendDeposit).not.toHaveBeenCalled()
 
     const header = await createCredential(charge(), challenge, { hash: HASH })
@@ -204,10 +223,45 @@ describe('payment policy (client safety surface)', () => {
   })
 })
 
+describe('a client that pays by itself needs a spend cap (spec §Amount and Asset Verification)', () => {
+  const capped = { maxAmountIn: { [arbitrumUsdcRequest.currency]: '2000000' } }
+  const hashOf = (header: string) => Credential.deserialize<Types.HashPayload>(header).payload.hash
+
+  test('it is not built with a wallet or sendDeposit and no policy.maxAmountIn', () => {
+    const { wallet } = fakeWallet()
+    const sendDeposit = async () => HASH
+    expect(() => charge({ walletClient: wallet })).toThrow(/policy\.maxAmountIn/)
+    expect(() => charge({ sendDeposit })).toThrow(/policy\.maxAmountIn/)
+    // Other policy fields do not bound what a server can ask for.
+    expect(() =>
+      charge({ walletClient: wallet, policy: { allowedOriginNetworks: ['eip155:42161'] } }),
+    ).toThrow(/policy\.maxAmountIn/)
+
+    expect(() => charge({ walletClient: wallet, policy: capped })).not.toThrow()
+    expect(() => charge({ sendDeposit, policy: capped })).not.toThrow()
+    // A client that only presents hashes the caller paid needs none.
+    expect(() => charge()).not.toThrow()
+  })
+
+  test('a wallet passed per request is not paid from without a cap either', async () => {
+    const { wallet, sent } = fakeWallet()
+    const challenge = makeChallenge(arbitrumUsdcRequest)
+    await expect(createCredential(charge(), challenge, { walletClient: wallet })).rejects.toThrow(
+      /maxAmountIn/,
+    )
+    expect(sent).toHaveLength(0)
+
+    // With a cap it pays, and a hash the caller supplies is presented with or without one.
+    await createCredential(charge({ policy: capped }), challenge, { walletClient: wallet })
+    expect(sent).toHaveLength(1)
+    expect(hashOf(await createCredential(charge(), challenge, { hash: HASH }))).toBe(HASH)
+  })
+})
+
 describe('built-in EVM deposit broadcast', () => {
   test('erc20 origin: transfer(recipient, amountIn) calldata to the token contract', async () => {
     const { wallet, sent } = fakeWallet()
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     const header = await createCredential(method, makeChallenge(arbitrumUsdcRequest))
 
     expect(sent).toHaveLength(1)
@@ -230,7 +284,7 @@ describe('built-in EVM deposit broadcast', () => {
 
   test('erc20 origin: a percent-encoded token reference is paid to the decoded contract', async () => {
     const { wallet, sent } = fakeWallet()
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     await createCredential(
       method,
       makeChallenge({
@@ -243,7 +297,7 @@ describe('built-in EVM deposit broadcast', () => {
 
   test('native (slip44) origin: value transfer to the deposit address', async () => {
     const { wallet, sent } = fakeWallet({ chainId: 1 })
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     const request: Types.ChargeRequest = {
       amount: '5000000000000000',
       currency: 'eip155:1/slip44:60',
@@ -263,7 +317,7 @@ describe('built-in EVM deposit broadcast', () => {
   })
 
   test('refuses chain mismatch, memo-bearing deposits, non-EVM origins, and reverted deposits', async () => {
-    const method = charge({ walletClient: fakeWallet({ chainId: 1 }).wallet })
+    const method = charge({ walletClient: fakeWallet({ chainId: 1 }).wallet, policy })
     await expect(createCredential(method, makeChallenge(arbitrumUsdcRequest))).rejects.toThrow(
       /chain 1/,
     )
@@ -272,7 +326,7 @@ describe('built-in EVM deposit broadcast', () => {
       ...arbitrumUsdcRequest,
       methodDetails: { ...arbitrumUsdcRequest.methodDetails, depositMemo: 'memo-1' },
     }
-    const arbWallet = charge({ walletClient: fakeWallet().wallet })
+    const arbWallet = charge({ walletClient: fakeWallet().wallet, policy })
     await expect(createCredential(arbWallet, makeChallenge(memoRequest))).rejects.toThrow(/memo/)
 
     const { btcRequest } = await import('../../test/vectors.js')
@@ -280,7 +334,7 @@ describe('built-in EVM deposit broadcast', () => {
       /eip155 origins/,
     )
 
-    const reverting = charge({ walletClient: fakeWallet({ revert: true }).wallet })
+    const reverting = charge({ walletClient: fakeWallet({ revert: true }).wallet, policy })
     await expect(createCredential(reverting, makeChallenge(arbitrumUsdcRequest))).rejects.toThrow(
       /reverted/,
     )
@@ -300,7 +354,7 @@ describe('built-in EVM deposit broadcast', () => {
     ['an amount of 2^256', { amount: (2n ** 256n).toString() }],
   ] as const)('refuses %s without sending anything', async (_, override) => {
     const { wallet, sent } = fakeWallet()
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     await expect(
       createCredential(method, makeChallenge({ ...arbitrumUsdcRequest, ...override })),
     ).rejects.toThrow(/nearintents-mpp-sdk/)
@@ -312,6 +366,7 @@ describe('sendDeposit callback (bring-your-own-chain)', () => {
   test('receives the verified request and its hash is presented', async () => {
     let seen: Types.ChargeRequest | undefined
     const method = charge({
+      policy,
       sendDeposit: async ({ request }) => {
         seen = request
         return 'btc-txid-abc'
@@ -330,7 +385,7 @@ describe('each deposit address is paid at most once', () => {
 
   test('a later challenge for a paid address re-presents its hash', async () => {
     const { wallet, sent } = fakeWallet()
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     const first = await createCredential(method, makeChallenge(arbitrumUsdcRequest))
     const second = await createCredential(method, makeChallenge(arbitrumUsdcRequest))
 
@@ -340,7 +395,7 @@ describe('each deposit address is paid at most once', () => {
 
   test('concurrent challenges for one address share a single deposit', async () => {
     const { wallet, sent } = fakeWallet()
-    const method = charge({ walletClient: wallet })
+    const method = charge({ walletClient: wallet, policy })
     await Promise.all([
       createCredential(method, makeChallenge(arbitrumUsdcRequest)),
       createCredential(method, makeChallenge(arbitrumUsdcRequest)),
@@ -351,6 +406,7 @@ describe('each deposit address is paid at most once', () => {
   test('another memo is another deposit, and a failed deposit stays payable', async () => {
     let calls = 0
     const method = charge({
+      policy,
       sendDeposit: async ({ request }) => {
         calls++
         if (calls === 1) throw new Error('broadcast failed')
@@ -370,7 +426,7 @@ describe('each deposit address is paid at most once', () => {
   test('payers sharing one instance each pay their own deposit', async () => {
     const a = fakeWallet({ address: '0x000000000000000000000000000000000000000A' })
     const b = fakeWallet({ address: '0x000000000000000000000000000000000000000B' })
-    const method = charge()
+    const method = charge({ policy })
     await createCredential(method, makeChallenge(arbitrumUsdcRequest), { walletClient: a.wallet })
     await createCredential(method, makeChallenge(arbitrumUsdcRequest), { walletClient: b.wallet })
     expect(a.sent).toHaveLength(1)
@@ -378,7 +434,7 @@ describe('each deposit address is paid at most once', () => {
 
     // Without an account address the payer is unknown, so nothing is remembered.
     const anonymous = fakeWallet()
-    const untracked = charge({ walletClient: { ...anonymous.wallet, account: undefined } })
+    const untracked = charge({ walletClient: { ...anonymous.wallet, account: undefined }, policy })
     await createCredential(untracked, makeChallenge(arbitrumUsdcRequest))
     await createCredential(untracked, makeChallenge(arbitrumUsdcRequest))
     expect(anonymous.sent).toHaveLength(2)
@@ -386,15 +442,18 @@ describe('each deposit address is paid at most once', () => {
 
   test('a sent deposit whose confirmation fails is presented again; a reverted one is paid again', async () => {
     const unconfirmed = fakeWallet({ waitError: new Error('timed out') })
-    const method = charge({ walletClient: unconfirmed.wallet })
-    await expect(createCredential(method, makeChallenge(arbitrumUsdcRequest))).rejects.toThrow(
-      /broadcast but its confirmation failed/,
+    const method = charge({ walletClient: unconfirmed.wallet, policy })
+    // mppx's own error for "sent, outcome unknown": its spending limits keep counting the deposit.
+    const failure = await createCredential(method, makeChallenge(arbitrumUsdcRequest)).catch(
+      (error) => error,
     )
+    expect(failure).toBeInstanceOf(Errors.BroadcastOutcomeUnknownError)
+    expect(failure).toMatchObject({ transactionHash: HASH })
     expect(hashOf(await createCredential(method, makeChallenge(arbitrumUsdcRequest)))).toBe(HASH)
     expect(unconfirmed.sent).toHaveLength(1)
 
     const reverting = fakeWallet({ revert: true })
-    const retried = charge({ walletClient: reverting.wallet })
+    const retried = charge({ walletClient: reverting.wallet, policy })
     for (let attempt = 0; attempt < 2; attempt++)
       await expect(createCredential(retried, makeChallenge(arbitrumUsdcRequest))).rejects.toThrow(
         /reverted/,
@@ -404,7 +463,7 @@ describe('each deposit address is paid at most once', () => {
 
   test('the hash of the mined transaction is presented after a wallet speed-up', async () => {
     const minedHash = '0x1111111111111111111111111111111111111111111111111111111111111111'
-    const method = charge({ walletClient: fakeWallet({ minedHash }).wallet })
+    const method = charge({ walletClient: fakeWallet({ minedHash }).wallet, policy })
     expect(hashOf(await createCredential(method, makeChallenge(arbitrumUsdcRequest)))).toBe(
       minedHash,
     )
@@ -416,7 +475,7 @@ describe('each deposit address is paid at most once', () => {
       const day = 24 * 60 * 60 * 1000
       const expiresIn = 10 * 60 * 1000 // makeChallenge's default window
       const { wallet, sent } = fakeWallet()
-      const method = charge({ walletClient: wallet })
+      const method = charge({ walletClient: wallet, policy })
       await createCredential(method, makeChallenge(arbitrumUsdcRequest))
 
       // Just before the first challenge's expires + 24 h: still remembered, and refreshed.

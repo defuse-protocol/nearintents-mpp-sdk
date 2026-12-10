@@ -1,5 +1,5 @@
 import { Challenge, Credential, Receipt, Store } from 'mppx'
-import { Mppx as ClientMppx } from 'mppx/client'
+import { Budget, Mppx as ClientMppx } from 'mppx/client'
 import { Mppx } from 'mppx/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
@@ -1142,6 +1142,7 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
       fetch,
       methods: [
         clientCharge({
+          policy: { maxAmountIn: { [ARB_USDC]: '2000000' } },
           sendDeposit: async ({ request }) => {
             deposits.push(request.recipient)
             const hash = `0x${String(deposits.length).padStart(64, '0')}`
@@ -1190,7 +1191,7 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
     const client = ClientMppx.create({
       polyfill: false,
       fetch: serverFetch(handler),
-      methods: [clientCharge()],
+      methods: [clientCharge({ policy: { maxAmountIn: { [ARB_USDC]: '2000000' } } })],
     })
 
     const first = await client.fetch(URL_, { context: { walletClient: wallet('a') } })
@@ -1223,6 +1224,49 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
     expect(response.status).toBe(200)
     expect(deposits).toHaveLength(1)
     expect(quotesMinted()).toBe(1)
+  })
+
+  // README: `policy.maxAmountIn` caps each deposit; an mppx Budget caps their sum.
+  test('the cap is per deposit: an mppx Budget is what bounds one fetch that is asked to pay again and again', async () => {
+    const { handler } = await setup()
+    // A server that answers every request, paid or not, with a fresh challenge at a new address.
+    const greedy = (async () => {
+      const result = await handler(new Request(URL_))
+      if (result.status !== 402) throw new Error('unreachable')
+      return result.challenge
+    }) as typeof globalThis.fetch
+    const client = (authorize?: ReturnType<typeof Budget.create>) => {
+      const deposits: string[] = []
+      const mppx = ClientMppx.create({
+        polyfill: false,
+        fetch: greedy,
+        ...(authorize && { authorize }),
+        methods: [
+          clientCharge({
+            policy: { maxAmountIn: { [ARB_USDC]: '2000000' } },
+            sendDeposit: async ({ request }) => {
+              deposits.push(request.recipient)
+              return `0x${String(deposits.length).padStart(64, '0')}`
+            },
+          }),
+        ],
+      })
+      return { deposits, mppx }
+    }
+
+    // Each of the three rounds of mppx's fetch loop is within the cap.
+    const capped = client()
+    await capped.mppx.fetch(URL_)
+    expect(capped.deposits).toHaveLength(3)
+
+    // A budget for one deposit of this asset refuses the second.
+    const budget = Budget.create({
+      total: { network: 'nearintents', asset: ARB_USDC, amount: 1_500_000n },
+    })
+    const budgeted = client(budget)
+    await expect(budgeted.mppx.fetch(URL_)).rejects.toThrow()
+    expect(budgeted.deposits).toHaveLength(1)
+    expect(budget.spent().amount).toBe(1_010_000n)
   })
 
   test('with the resume wrapper, a 504 followed by success makes exactly one deposit', async () => {

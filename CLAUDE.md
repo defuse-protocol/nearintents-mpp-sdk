@@ -83,8 +83,13 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 7. **Client-side spec MUSTs are assertions, not docs:** verify
    `amount`/`currency`/`recipient`/`originNetwork` and the destination leg
    before paying; refuse past `expires` and past `methodDetails.depositDeadline`;
-   payment policy config (allowed origin
-   networks/assets, `maxAmountIn` cap); `source` as `did:pkh`.
+   payment policy config (allowed origin networks/assets, `maxAmountIn` cap);
+   `source` as `did:pkh`. The client cannot authenticate a challenge, so a
+   client that pays by itself (`walletClient`, `sendDeposit`, or a wallet
+   passed per request) is refused without `policy.maxAmountIn`; the cap is per
+   deposit (an mppx `Budget` bounds the sum). A deposit that was sent but not
+   confirmed throws mppx's `BroadcastOutcomeUnknownError`, so mppx's spending
+   limits keep counting it.
 8. **Post-terminal 402 nuance:** mppx computes the retry challenge BEFORE
    `verify` runs, so the 402 returned immediately after a non-success terminal
    echoes the just-spent quote, and mppx's client fetch pays it automatically.
