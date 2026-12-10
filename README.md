@@ -36,7 +36,7 @@ Three things the server method needs from its deployment (details under
 `Mppx.create()`**, a **durable store shared by every instance**, and a **rate
 limiter in front of paid routes**.
 
-Client (`policy` as safety surface, the client pays before delivery):
+Client (it pays before delivery, so `policy.maxAmountIn` is its safety surface):
 
 ```ts
 import { Mppx } from 'mppx/client'
@@ -95,13 +95,30 @@ A hash presented after `expires` is answered `payment-expired` with a
 challenge for the same address; build the credential again from that
 response ([`examples/client.ts`](examples/client.ts) shows the loop).
 
-A `policy` is **strongly recommended for any autonomous payer.** The client
-always schema-validates the challenge and refuses to pay past `expires`, but
-the *value* checks — allowed origin networks/assets, per-asset `maxAmountIn`
-caps, and the expected destination leg — only run when a `policy` is
-configured. Without one, the client will pay any authentic challenge the
-server presents; the policy is the client's safety surface since it pays
-before delivery.
+**A client that pays by itself must set `policy.maxAmountIn`.** The client
+cannot authenticate a challenge: whatever server it fetches from names the
+asset, the amount and the address, and the client pays before delivery. So
+`nearintents.charge()` refuses to be built with `walletClient` or
+`sendDeposit` and no `maxAmountIn`, and it refuses a challenge whose currency
+has no entry. The other checks (allowed origin networks and assets, the
+expected destination leg, `expectedRefundTo`) run when you configure them.
+The client always schema-validates the challenge and never pays past
+`expires` or past the deposit deadline. A client that only presents hashes of
+deposits you sent yourself needs no policy.
+
+The cap bounds each deposit, not their sum: one `fetch` can be asked to pay up
+to three times. For a cumulative limit, give the mppx client a `Budget`:
+
+```ts
+import { Budget, Mppx } from 'mppx/client'
+
+const budget = Budget.create({
+  // `network` is the method name; `asset` is the challenge's `currency`,
+  // exactly as the server sends it (case included).
+  total: { network: 'nearintents', asset: 'eip155:42161/erc20:0xaf88…5831', amount: 5_000_000n },
+})
+const mppx = Mppx.create({ authorize: budget /* , fetch, methods as above */ })
+```
 
 ## How it works
 
@@ -346,6 +363,17 @@ primitives from the spec's examples.
   without a credential.
 - The 1Click token list is not unique per asset; an entry marked
   `(DEPRECATED)` is never used.
+- The server does not cache a challenge and reissue the same `recipient`, as
+  §Expiry recommends: every request gets its own deposit address. A shared
+  address would let one requester present another's deposit, which is what
+  §Challenge Binding rules out.
+- A challenge re-issued for a deposit that was already presented (after
+  `payment-expired`, or on a 503 or 504) carries a fresh `expires`, which can
+  be later than the deposit deadline, for up to 24 h. Do not pay a deposit
+  address after its `depositDeadline`; the SDK client refuses to.
+- `description` is one of the route terms an echoed challenge must match,
+  together with `externalId` and the slippage tolerance. It only decides
+  whether the challenge belongs to this route, never what was paid.
 
 ## Development
 
