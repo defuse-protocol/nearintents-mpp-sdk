@@ -55,8 +55,9 @@ Client:
 - The client refuses to broadcast a deposit after the challenge's
   `methodDetails.depositDeadline`.
 - A deposit you sent yourself has to be presented against the 402 you paid:
-  `mppx.createCredential(response, { hash })`. `context.hash` is now presented
-  after `expires` too, since presenting moves no funds.
+  build the credential for that challenge with mppx's `Credential.from` (the
+  README shows how). `mppx.fetch(url, { context: { hash } })` asks for a new
+  challenge, so it would present the hash against a different address.
 
 Deployment: use a durable store shared by every instance (it is what prevents
 a second delivery) and put a rate limiter in front of paid routes (every
