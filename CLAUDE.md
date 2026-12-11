@@ -87,9 +87,12 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    `source` as `did:pkh`. The client cannot authenticate a challenge, so a
    client that pays by itself (`walletClient`, `sendDeposit`, or a wallet
    passed per request) is refused without `policy.maxAmountIn`; the cap is per
-   deposit (an mppx `Budget` bounds the sum). A deposit that was sent but not
-   confirmed throws mppx's `BroadcastOutcomeUnknownError`, so mppx's spending
-   limits keep counting it.
+   deposit (an mppx `Budget` bounds the sum). For a deposit that was sent but
+   not confirmed, the built-in wallet throws mppx's
+   `BroadcastOutcomeUnknownError`: the client keeps its hash and mppx's
+   spending limits keep counting it. A `sendDeposit` callback resolves with
+   the hash once the deposit is sent, or rejects with that same error; a plain
+   rejection after sending lets a retry on the same 402 pay the address twice.
 8. **Post-terminal 402 nuance:** mppx computes the retry challenge BEFORE
    `verify` runs, so the 402 returned immediately after a non-success terminal
    echoes the just-spent quote, and mppx's client fetch pays it automatically.

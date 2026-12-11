@@ -71,8 +71,23 @@ example, about 2 hours for the Bitcoin one), and never longer than
 request's `signal` ends it at once. If it returns a 5xx, keep the credential:
 it is the only way to redeem that deposit.
 
-Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. To
-present the hash of a deposit you sent yourself, keep the 402 you paid and
+Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. It sends
+the deposit and resolves with the transaction hash, and it can resolve as soon
+as the deposit is sent: until 1Click has seen the deposit the server answers
+504, and `resume()` presents the hash again. Wait for the outcome first only
+where a sent transaction can still fail, and reject if it did.
+
+**Once a deposit is sent, `sendDeposit` must not reject with an ordinary
+error.** The client forgets a deposit address whose payment was rejected, so
+trying again on the same 402 pays that address a second time, and an mppx
+`Budget` does not count the first deposit. To fail the request for a deposit
+that was sent (you waited and cannot tell whether it will land), reject with
+mppx's `Errors.BroadcastOutcomeUnknownError({ transactionHash })`: the client
+keeps the hash for that address and mppx counts the spend. Its
+`transactionHash` is typed as an EVM hash, so cast any other format. The
+built-in wallet does this by itself.
+
+To present the hash of a deposit you sent yourself, keep the 402 you paid and
 build the credential for that challenge. Every 402 carries its own deposit
 address, so `mppx.fetch(url, { context: { hash } })` would present the hash
 against a different address:
@@ -214,6 +229,13 @@ invocation, then polls a separately funded deposit in a second invocation.
   refused after the payer has paid. Such a mismatch shows on the first payment
   as a `credential.refused` event with reason `signature` or `realm`.
   `secretKey` accepts an array while a key is being rotated.
+- **Change a route's terms only when no payment is in flight.** An echoed
+  challenge has to match the route as it is configured now: both assets,
+  `destinationRecipient`, `amountOut`, `description`, `externalId`, the
+  slippage tolerance and a fixed `refundTo`, besides the key and the realm.
+  After a change to any of them, every credential for a challenge issued
+  before it is refused, for deposits already made too (`credential.refused`
+  with reason `terms`): that payer has paid and is not served.
 - **Per-origin expiry.** Size the mppx route `expires` to the origin chain:
   minutes for fast chains, 45–60 minutes for Bitcoin. The example server
   creates the route handler per request so the absolute mppx `expires`

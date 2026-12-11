@@ -1291,6 +1291,42 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
     expect(quotesMinted()).toBe(1)
   })
 
+  // README: a `sendDeposit` callback may resolve as soon as its deposit is sent.
+  test('a deposit presented before 1Click has seen it answers 504; the same credential redeems it once it lands', async () => {
+    const { handler } = await setup({ settlementTimeout: 0.2, pollInterval: 10 })
+    const statuses: number[] = []
+    const observing = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await serverFetch(handler)(input, init)
+      statuses.push(response.status)
+      if (response.status !== 504) return response
+      // The deposit lands, and 1Click sees it, while the client waits to present again.
+      mock.deposit(DEPOSIT_1, HASH)
+      const headers = new Headers(response.headers)
+      headers.delete('retry-after') // the wrapper would wait the 5 seconds it asks for
+      return new Response(response.body, { status: 504, headers })
+    }) as typeof globalThis.fetch
+    let sends = 0
+    const client = ClientMppx.create({
+      polyfill: false,
+      fetch: resume(observing, { delayMs: 10 }),
+      methods: [
+        clientCharge({
+          policy: { maxAmountIn: { [ARB_USDC]: '2000000' } },
+          // Sent, not confirmed: nothing has reached 1Click when the hash is presented.
+          sendDeposit: async () => {
+            sends++
+            return HASH
+          },
+        }),
+      ],
+    })
+
+    expect((await client.fetch(URL_)).status).toBe(200)
+    expect(statuses).toEqual([402, 504, 200])
+    expect(sends).toBe(1)
+    expect(quotesMinted()).toBe(1)
+  })
+
   test('without it, a deposit interrupted by a 1Click outage is only redeemed by presenting the SAME credential again', async () => {
     const { handler } = await setup({ settlementTimeout: 0.2, pollInterval: 20 })
     // Record the paid credential, as a caller that does not use resume() has to after a 5xx.
