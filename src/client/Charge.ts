@@ -17,8 +17,8 @@ const evmAddress = /^0x[0-9a-fA-F]{40}$/
  *
  * The deposit itself is provided one of three ways (first match wins):
  * 1. `context.hash` — the deposit was already broadcast; present its tx hash.
- * 2. `sendDeposit` — a callback that pays the origin-chain leg and resolves
- *    with the confirmed tx hash (bring-your-own-chain).
+ * 2. `sendDeposit` — a callback that sends the origin-chain deposit and
+ *    resolves with its tx hash (bring-your-own-chain).
  * 3. `walletClient` (config or context) — built-in EVM broadcast for
  *    `eip155:*` origins (native transfers and ERC-20 `transfer`); any viem
  *    WalletClient extended with public actions satisfies the interface.
@@ -224,9 +224,18 @@ export declare namespace charge {
   }
 
   /**
-   * Pays the deposit and resolves with its confirmed tx hash. Reject only when
-   * nothing was broadcast: a rejection lets the next challenge for this
-   * deposit address pay it again.
+   * Sends the deposit and resolves with its transaction hash. It may resolve
+   * as soon as the deposit is sent: until 1Click has seen it the server
+   * answers 504, and `resume()` presents the hash again. Wait for the outcome
+   * first only where a sent transaction can still fail, and reject if it did.
+   *
+   * Otherwise reject only when nothing was sent. The client forgets a deposit
+   * address whose payment was rejected, so trying again on the same 402 pays
+   * that address a second time, and an mppx `Budget` does not count the first
+   * deposit. To fail the request for a deposit that was sent, reject with
+   * mppx's `Errors.BroadcastOutcomeUnknownError`: the client keeps its hash
+   * for that address and mppx counts the spend. Its `transactionHash` is typed
+   * as an EVM hash, so cast any other format.
    */
   type SendDeposit = (parameters: {
     challenge: { id: string; expires?: string | undefined }
@@ -241,8 +250,9 @@ export declare namespace charge {
      */
     policy?: Policy | undefined
     /**
-     * Pays the origin-chain leg and resolves with the confirmed tx hash. Reject
-     * only when nothing was broadcast, or the next challenge pays again.
+     * Sends the origin-chain deposit and resolves with its tx hash, as soon as
+     * it is sent. Once a deposit is sent it must not reject with an ordinary
+     * error: see {@link SendDeposit}.
      */
     sendDeposit?: SendDeposit | undefined
     /** EVM wallet for the built-in `eip155:*` broadcast. */

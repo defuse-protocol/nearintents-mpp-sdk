@@ -461,6 +461,30 @@ describe('each deposit address is paid at most once', () => {
     expect(reverting.sent).toHaveLength(2)
   })
 
+  // README: the way out for a `sendDeposit` whose deposit was sent but that
+  // would rather fail the request than present an unconfirmed hash.
+  test('a sendDeposit that rejects with BroadcastOutcomeUnknownError keeps its hash for that address', async () => {
+    let sends = 0
+    const method = charge({
+      policy,
+      sendDeposit: async () => {
+        sends++
+        throw new Errors.BroadcastOutcomeUnknownError({
+          cause: new Error('confirmation timed out'),
+          // mppx types the hash for EVM chains: a Bitcoin txid needs the cast.
+          transactionHash: 'btc-txid-abc' as `0x${string}`,
+        })
+      },
+    })
+
+    await expect(createCredential(method, makeChallenge(btcRequest))).rejects.toBeInstanceOf(
+      Errors.BroadcastOutcomeUnknownError,
+    )
+    // Trying again on the same 402 presents the deposit instead of paying twice.
+    expect(hashOf(await createCredential(method, makeChallenge(btcRequest)))).toBe('btc-txid-abc')
+    expect(sends).toBe(1)
+  })
+
   test('the hash of the mined transaction is presented after a wallet speed-up', async () => {
     const minedHash = '0x1111111111111111111111111111111111111111111111111111111111111111'
     const method = charge({ walletClient: fakeWallet({ minedHash }).wallet, policy })
