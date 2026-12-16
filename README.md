@@ -71,6 +71,11 @@ example, about 2 hours for the Bitcoin one), and never longer than
 request's `signal` ends it at once. If it returns a 5xx, keep the credential:
 it is the only way to redeem that deposit.
 
+A deposit can take longer to settle than the challenge's `expires`. The
+server then answers `payment-expired` with a challenge for the same deposit
+address, and `resume()` presents the same hash on that challenge: nothing is
+paid again, and an mppx `Budget` counts the deposit once.
+
 Non-EVM origins (BTC, Solana, …) pay via the `sendDeposit` callback. It sends
 the deposit and resolves with the transaction hash, and it can resolve as soon
 as the deposit is sent: until 1Click has seen the deposit the server answers
@@ -107,8 +112,8 @@ const response = await nearintents.resume()(url, { headers: { authorization } })
 ```
 
 A hash presented after `expires` is answered `payment-expired` with a
-challenge for the same address; build the credential again from that
-response ([`examples/client.ts`](examples/client.ts) shows the loop).
+challenge for the same address; `resume()` presents the hash on that
+challenge for you.
 
 **A client that pays by itself must set `policy.maxAmountIn`.** The client
 cannot authenticate a challenge: whatever server it fetches from names the
@@ -245,8 +250,9 @@ invocation, then polls a separately funded deposit in a second invocation.
   arrives after it is refunded by 1Click.
 - **Late presentation.** A deposit made in time can be presented until 24 h
   after its deposit deadline. Past `expires` the server answers
-  `payment-expired` with a challenge for the same address; the client presents
-  the same hash on it (the SDK client does this within one `fetch`).
+  `payment-expired` with a challenge for the same address, and the client
+  presents the same hash on it. `nearintents.resume()` does that within the
+  same `fetch`.
 - **Under-deposits are not final.** If a deposit lands below
   `methodDetails.minAmountIn`, 1Click reports `INCOMPLETE_DEPOSIT` and still
   accepts a top-up until the deposit deadline. The server answers

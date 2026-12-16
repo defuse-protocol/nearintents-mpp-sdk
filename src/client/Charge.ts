@@ -1,4 +1,4 @@
-import { Credential, Errors, Expires, Method, z } from 'mppx'
+import { Challenge, Credential, Errors, Expires, Method, z } from 'mppx'
 
 import * as Methods from '../Methods.js'
 import * as Types from '../Types.js'
@@ -413,6 +413,11 @@ async function broadcastEvmDeposit(
  * `maxDurationMs`, which the server cannot extend. Any other 5xx gets 10
  * attempts. Aborting the request's `signal` ends it at once. If it returns a
  * 5xx, keep the credential: it is the only way to redeem that deposit.
+ *
+ * A credential whose challenge has expired is answered `payment-expired` with
+ * a challenge for the same deposit address. The wrapper presents the same hash
+ * on that challenge, at most ten times; nothing is paid again. Because it does
+ * so below mppx's fetch loop, an mppx `Budget` counts the deposit once.
  */
 export function resume(
   fetch: typeof globalThis.fetch = globalThis.fetch,
@@ -433,13 +438,24 @@ export function resume(
       /(^|,)\s*Payment\s+\S/i.test(headers.get('authorization') ?? '')
     // The challenge says how long the deposit can still settle; the client's
     // own ceiling, counted from this first send, bounds what a server can ask.
-    const until = Math.min(
-      settlesBy(headers.get('payment-authorization') ?? headers.get('authorization')),
-      Date.now() + maxDurationMs,
-    )
+    const header = headers.has('payment-authorization') ? 'payment-authorization' : 'authorization'
+    const until = Math.min(settlesBy(headers.get(header)), Date.now() + maxDurationMs)
+    let followed = 0
     for (let attempt = 1; ; attempt++) {
       const response = await fetch(input instanceof Request ? input.clone() : input, init)
-      if (!paid || response.status < 500) return response
+      if (!paid) return response
+      if (response.status === 402) {
+        // An honest server re-issues a deposit once per `expires` window.
+        const more = attempts !== undefined ? attempt < attempts : followed < 10
+        const credential = more ? await reissued(response, headers.get(header)) : undefined
+        if (!credential) return response
+        followed++
+        headers.set(header, credential)
+        init = { ...init, headers }
+        await response.body?.cancel().catch(() => undefined)
+        continue
+      }
+      if (response.status < 500) return response
       const retryAfter = Number(response.headers.get('retry-after'))
       const waitMs = Math.min(retryAfter > 0 ? retryAfter * 1000 : delayMs, maxDelayMs)
       // An explicit `attempts` is a hard cap. Otherwise: at least 10 attempts,
@@ -454,6 +470,44 @@ export function resume(
       await response.body?.cancel().catch(() => undefined)
       await wait(waitMs, signal)
     }
+  }
+}
+
+/**
+ * The credential to present after a `payment-expired` answer: the payload that
+ * was sent, on the challenge the server re-issued for the same deposit address
+ * and memo. It presents a deposit that was already made and pays nothing.
+ * Undefined for any other answer, and for a credential of another method.
+ */
+async function reissued(response: Response, sent: string | null): Promise<string | undefined> {
+  try {
+    if (!response.headers.get('content-type')?.includes('application/problem+json'))
+      return undefined
+    const { type } = (await response.clone().json()) as { type?: unknown }
+    if (type !== 'https://paymentauth.org/problems/payment-expired') return undefined
+    const scheme = sent && Credential.extractPaymentScheme(sent)
+    if (!scheme) return undefined
+    const { challenge, payload, source } = Credential.deserialize<Types.HashPayload>(scheme)
+    if (challenge.method !== Methods.charge.name || challenge.intent !== Methods.charge.intent)
+      return undefined
+    const paid = challenge.request as Partial<Types.ChargeRequest>
+    if (payload?.type !== 'hash' || typeof paid.recipient !== 'string') return undefined
+    const offer = Challenge.fromResponseList(response).find((offered) => {
+      const request = offered.request as Partial<Types.ChargeRequest>
+      return (
+        offered.method === challenge.method &&
+        offered.intent === challenge.intent &&
+        request.recipient === paid.recipient &&
+        (request.methodDetails?.depositMemo ?? null) ===
+          (paid.methodDetails?.depositMemo ?? null) &&
+        Date.parse(offered.expires ?? '') > Date.now()
+      )
+    })
+    if (!offer) return undefined
+    const credential = Credential.from({ challenge: offer, payload, ...(source && { source }) })
+    return sent.replace(scheme, Credential.serialize(credential))
+  } catch {
+    return undefined
   }
 }
 

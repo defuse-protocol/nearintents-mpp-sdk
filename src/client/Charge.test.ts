@@ -2,6 +2,7 @@ import { Challenge, Credential, Errors } from 'mppx'
 import { describe, expect, test, vi } from 'vitest'
 
 import {
+  arbitrumSource,
   arbitrumUsdcRequest,
   btcRequest,
   makeChallenge,
@@ -725,5 +726,169 @@ describe('resume(): a paid request is sent again while the server answers 5xx', 
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+// A credential presented after `expires` is answered payment-expired with a
+// challenge for the same deposit address. resume() presents the same hash on
+// that challenge, below mppx's fetch loop.
+describe('resume(): a challenge re-issued after payment-expired is followed', () => {
+  const URL_ = 'https://api.example.com/resource'
+  const past = () => new Date(Date.now() - 1_000).toISOString()
+  const later = (ms: number) => new Date(Date.now() + ms).toISOString()
+
+  /** The credential of a deposit that was made in time, for a challenge that has since expired. */
+  const lateCredential = () =>
+    makeCredentialHeader(makeChallenge(arbitrumUsdcRequest, { expires: past() }), {
+      hash: HASH,
+      source: arbitrumSource,
+    })
+
+  /** A 402 with a problem of `type` that offers `challenge`. */
+  function problem(challenge: ReturnType<typeof makeChallenge>, type = 'payment-expired') {
+    return new Response(
+      JSON.stringify({ type: `https://paymentauth.org/problems/${type}`, status: 402 }),
+      {
+        status: 402,
+        headers: {
+          'content-type': 'application/problem+json',
+          'www-authenticate': Challenge.serialize(challenge),
+        },
+      },
+    )
+  }
+
+  /** A fetch that answers with `responses` in order (then 200), recording the credentials it was sent. */
+  function scripted(header: string, ...responses: (() => Response)[]) {
+    const sent: (string | null)[] = []
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(new Request(input, init).headers.get(header))
+      return responses.shift()?.() ?? new Response('ok')
+    }) as typeof globalThis.fetch
+    return { fetch, sent }
+  }
+
+  test('the same hash and source are presented on the challenge for the same deposit address', async () => {
+    const reissued = makeChallenge(arbitrumUsdcRequest, { expires: later(300_000) })
+    const { fetch, sent } = scripted('authorization', () => problem(reissued))
+
+    const response = await resume(fetch, { delayMs: 1 })(URL_, {
+      headers: { authorization: lateCredential() },
+    })
+
+    expect(response.status).toBe(200)
+    expect(sent).toHaveLength(2)
+    const followed = Credential.deserialize<Types.HashPayload>(sent[1] ?? '')
+    expect(followed.challenge.id).toBe(reissued.id)
+    expect(followed.payload).toEqual({ type: 'hash', hash: HASH })
+    expect(followed.source).toBe(arbitrumSource)
+  })
+
+  test('a credential sent in Payment-Authorization is followed in that header', async () => {
+    const reissued = makeChallenge(arbitrumUsdcRequest, { expires: later(300_000) })
+    const { fetch, sent } = scripted('payment-authorization', () => problem(reissued))
+
+    const response = await resume(fetch, { delayMs: 1 })(URL_, {
+      headers: { 'payment-authorization': lateCredential() },
+    })
+
+    expect(response.status).toBe(200)
+    expect(Credential.deserialize(sent[1] ?? '').challenge.id).toBe(reissued.id)
+  })
+
+  test('nothing else is followed: the 402 is returned as it came', async () => {
+    const withDetails = (methodDetails: Partial<Types.MethodDetails>) => ({
+      ...arbitrumUsdcRequest,
+      methodDetails: { ...arbitrumUsdcRequest.methodDetails, ...methodDetails },
+    })
+    const answers: Record<string, () => Response> = {
+      'another deposit address': () =>
+        problem(
+          makeChallenge({
+            ...arbitrumUsdcRequest,
+            recipient: '0x000000000000000000000000000000000000dEaD',
+          }),
+        ),
+      'another memo': () => problem(makeChallenge(withDetails({ depositMemo: 'other' }))),
+      'a challenge that has itself expired': () =>
+        problem(makeChallenge(arbitrumUsdcRequest, { expires: past() })),
+      'another problem': () =>
+        problem(
+          makeChallenge(arbitrumUsdcRequest, { expires: later(300_000) }),
+          'verification-failed',
+        ),
+      'no challenge at all': () =>
+        new Response(JSON.stringify({ type: 'https://paymentauth.org/problems/payment-expired' }), {
+          status: 402,
+          headers: { 'content-type': 'application/problem+json' },
+        }),
+    }
+    for (const [name, answer] of Object.entries(answers)) {
+      const { fetch, sent } = scripted('authorization', answer)
+      const response = await resume(fetch, { delayMs: 1 })(URL_, {
+        headers: { authorization: lateCredential() },
+      })
+      expect(response.status, name).toBe(402)
+      expect(sent, name).toHaveLength(1)
+      // The caller can still read the answer.
+      expect(((await response.json()) as { type: string }).type, name).toContain('/problems/')
+    }
+  })
+
+  // Presenting again is safe for a hash. For another method's payload, such as
+  // a signed transaction, sending it on a new challenge could pay twice.
+  test('a credential of another method, or one that is not a hash, is left alone', async () => {
+    const expired = makeChallenge(arbitrumUsdcRequest, { expires: past() })
+    const reissued = makeChallenge(arbitrumUsdcRequest, { expires: later(300_000) })
+    const cases = {
+      'another method': {
+        sent: Credential.from({
+          challenge: { ...expired, method: 'other' },
+          payload: { type: 'hash', hash: HASH },
+        }),
+        offered: { ...reissued, method: 'other' },
+      },
+      'another payload': {
+        sent: Credential.from({ challenge: expired, payload: { type: 'transaction' } }),
+        offered: reissued,
+      },
+    }
+    for (const [name, { sent: credential, offered }] of Object.entries(cases)) {
+      const { fetch, sent } = scripted('authorization', () => problem(offered as never))
+      const response = await resume(fetch, { delayMs: 1 })(URL_, {
+        headers: { authorization: Credential.serialize(credential as never) },
+      })
+      expect(response.status, name).toBe(402)
+      expect(sent, name).toHaveLength(1)
+    }
+  })
+
+  test('a server that answers payment-expired every time is followed ten times at most', async () => {
+    // Every answer re-issues the deposit under a new `expires`, as a server stuck in a loop would.
+    let issued = 0
+    const forever = () =>
+      problem(makeChallenge(arbitrumUsdcRequest, { expires: later(300_000 + issued++) }))
+    const always = (header: string) => {
+      const sent: (string | null)[] = []
+      const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(new Request(input, init).headers.get(header))
+        return forever()
+      }) as typeof globalThis.fetch
+      return { fetch, sent }
+    }
+
+    const unbounded = always('authorization')
+    const response = await resume(unbounded.fetch, { delayMs: 1 })(URL_, {
+      headers: { authorization: lateCredential() },
+    })
+    expect(response.status).toBe(402)
+    expect(unbounded.sent).toHaveLength(11)
+
+    // `attempts` stays a hard cap on everything that is sent.
+    const capped = always('authorization')
+    await resume(capped.fetch, { attempts: 3, delayMs: 1 })(URL_, {
+      headers: { authorization: lateCredential() },
+    })
+    expect(capped.sent).toHaveLength(3)
   })
 })
