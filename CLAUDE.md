@@ -13,7 +13,7 @@ its chosen asset on its chosen chain).
 
 **Normative wire contract:** `docs/spec/draft-nearintents-charge-01.md`
 (registered in `tempoxyz/mpp-specs` as `specs/methods/nearintents/`). Tests
-cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
+cite it.
 
 ## Commands
 
@@ -30,8 +30,8 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 - `src/server/Charge.ts` — server `charge()`, stateless at issue time: `mint()` (one wet quote per credential-less request, nothing stored), `redeemable()` (authenticates an echoed challenge: HMAC, realm, route terms, deposit-deadline bound, not settled), route-static stableBinding, verify (in-flight claim per deposit address → status-observation deposit confirmation → poll to terminal → atomic settled marker → extended receipt / mapped problem)
 - `src/client/Charge.ts` — client `charge()`: schema + expires + policy assertions, hash credential, built-in EVM broadcast (`walletClient`), `sendDeposit` for non-EVM origins; `resume()`: a fetch wrapper that presents the same credential again while the server answers 5xx, and the same hash on a challenge re-issued after `payment-expired`
 - `test/` — mock 1Click server (`OneClickMock.ts`), wire-vector fixtures, e2e
-- `examples/` — two-origin merchant server (`server.ts`: Arbitrum 5-min + BTC 45-min windows, rolling expires via per-request route creation) and paying client (`client.ts`: prints the challenge, then pays it with `PRIVATE_KEY` via viem or with a deposit hash typed into the same run); run with `pnpm example:server` / `example:client` (env in `.env`)
-- `demo/` — browser storefront: `demo/server` (paid modules + static serving; the deployable reference endpoint, see root `Dockerfile`) and `demo/app` (Vite React **workspace package** — declared in `pnpm-workspace.yaml` — running the real client in-browser: injected-wallet EVM path + manual-hash path). `pnpm demo:server` / `demo:app` / `demo:build`. Note: pnpm's default 24h release-age gate excludes `mppx` (`minimumReleaseAgeExclude`) because we adopt its releases same-day.
+- `examples/` — command-line payer for the demo server (`client.ts`: prints the challenge, then pays it with `PRIVATE_KEY` via viem or with a deposit hash typed into the same run; `pnpm example:client`, env in `.env`) and the manual live-funds harness (`live-oneclick-smoke.ts`)
+- `demo/` — browser storefront and the only merchant server in the repo: `demo/server` (two paid routes, `/api/insight` from Arbitrum with a 5-min window and `/api/report` from BTC with a 45-min one, rolling expires via per-request route creation; static serving; Node listener from mppx's `Request.toNodeListener`) and `demo/app` (Vite React **workspace package** — declared in `pnpm-workspace.yaml` — running the real client in-browser: injected-wallet EVM path + manual-hash path). `pnpm demo:server` / `demo:app` / `demo:build`. Note: pnpm's default 24h release-age gate excludes `mppx` (`minimumReleaseAgeExclude`) because we adopt its releases same-day.
 
 ## Hard constraints (verified upstream — do not rediscover)
 
@@ -209,7 +209,7 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
   credential → `invalid-challenge` → fresh quote on the next request.
 - `Payment-Receipt` carries `challengeId`, `originTxHash`
   (+ `destinationNetwork`) per the spec's receipt table.
-- One real small-amount cross-chain payment via the example server (manual). ✓
+- One real small-amount cross-chain payment against a local merchant server (manual). ✓
 - Package published as `@defuse-protocol/nearintents-mpp-sdk` with provenance;
   mpp.dev method-page PR opened. ✓
 
@@ -219,5 +219,6 @@ a public reference endpoint and the mpp.dev service-directory (`services.ts`) /
 MPPScan registration. The directory lists *live* services and implies an
 operational commitment (uptime, JWT rotation, merchant reconciliation); a
 synthetic demo is the wrong first entry. The demo remains runnable locally
-(`pnpm demo:server` + `demo:app`) and the root `Dockerfile` stays deploy-ready
-for when that decision flips.
+(`pnpm demo:server` + `demo:app`). There is no container image: the
+`Dockerfile` was never built anywhere and was removed; write one when hosting
+comes into scope.

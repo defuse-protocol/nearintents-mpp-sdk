@@ -10,7 +10,10 @@
  * A deposit address belongs to one challenge: a second run is given a new
  * address, so a hash has to be presented in the run that printed its address.
  *
- * Run:  pnpm example:client [url]           (default http://localhost:8402/premium)
+ * The merchant is the demo server (`pnpm demo:server`): /api/insight is paid
+ * from Arbitrum USDC, /api/report from native Bitcoin.
+ *
+ * Run:  pnpm example:client [url]      (default http://localhost:8402/api/insight)
  * Env:  PRIVATE_KEY       0x… key of a funded Arbitrum account (REAL FUNDS)
  */
 import { createInterface } from 'node:readline/promises'
@@ -20,7 +23,7 @@ import { Mppx } from 'mppx/client'
 import { charge, resume } from '../src/client/Charge.js'
 import type * as Types from '../src/Types.js'
 
-const url = process.argv[2] ?? 'http://localhost:8402/premium'
+const url = process.argv[2] ?? 'http://localhost:8402/api/insight'
 const privateKey = process.env.PRIVATE_KEY
 
 const ARB_USDC = 'eip155:42161/erc20:0xaf88d065e77c8cC2239327C5EDb3A432268e5831'
@@ -94,25 +97,13 @@ if (!walletClient) {
 }
 
 console.log(`Paying for ${url} …`)
-let response = paymentRequired
-let authorization = ''
-// One more round only for a hash presented after `expires`: the server then
-// answers payment-expired with the same address under a fresh `expires`.
-for (let round = 0; round < 2; round++) {
-  authorization = hash
-    ? // A deposit that was already sent is presented as is: mppx's client
-      // refuses to build a credential once `expires` has passed.
-      Credential.serialize(
-        Credential.from({
-          challenge: Challenge.fromResponse(response),
-          payload: { type: 'hash', hash },
-        }),
-      )
-    : await mppx.createCredential(response)
-  response = await send(url, { headers: { authorization } })
-  const problem = response.status === 402 ? await response.clone().json() : undefined
-  if (!String(problem?.type).endsWith('/payment-expired')) break
-}
+const authorization = hash
+  ? // A deposit that was already sent is presented as is: mppx's client
+    // refuses to build a credential once `expires` has passed. If it has,
+    // resume() presents the hash on the challenge the server then re-issues.
+    Credential.serialize(Credential.from({ challenge, payload: { type: 'hash', hash } }))
+  : await mppx.createCredential(paymentRequired)
+const response = await send(url, { headers: { authorization } })
 
 console.log(`HTTP ${response.status}`)
 console.log(await response.text())

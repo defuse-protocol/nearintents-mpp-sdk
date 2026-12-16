@@ -21,7 +21,7 @@ import * as http from 'node:http'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Store } from 'mppx'
-import { Expires, Mppx, NodeListener } from 'mppx/server'
+import { Expires, Mppx, Request as NodeRequest } from 'mppx/server'
 
 import { nearintents } from '../../src/server/index.js'
 import * as insight from './modules/insight.js'
@@ -143,48 +143,33 @@ function serveStatic(route: string): Response | undefined {
   // admit sibling dirs like `<appDist>-evil`; compare the relative path.
   const rel = path.relative(appDist, resolved)
   if (rel.startsWith('..') || path.isAbsolute(rel)) return undefined
-  const file = fs.existsSync(resolved) ? resolved : path.join(appDist, 'index.html')
-  if (!fs.existsSync(file)) return undefined
+  // A directory exists too (`/assets`), and reading one throws.
+  const isFile = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true
+  const file = isFile(resolved) ? resolved : path.join(appDist, 'index.html')
+  if (!isFile(file)) return undefined
   return new Response(fs.readFileSync(file), {
     headers: { 'content-type': contentTypes[path.extname(file)] ?? 'application/octet-stream' },
   })
 }
 
+function serve(request: Request): Response | Promise<Response> {
+  const { pathname } = new URL(request.url)
+  if (pathname.startsWith('/api/')) return serveApi(request, pathname)
+  return (
+    serveStatic(pathname) ??
+    Response.json(
+      { hint: 'build the app first: pnpm -C demo/app install && pnpm -C demo/app build' },
+      { status: 404 },
+    )
+  )
+}
+
 const port = Number(process.env.PORT ?? 8402)
-http
-  .createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://localhost:${port}`)
-    const request = new Request(url, {
-      method: req.method ?? 'GET',
-      headers: Object.entries(req.headers).flatMap(([key, value]) =>
-        value === undefined
-          ? []
-          : Array.isArray(value)
-            ? value.map((entry) => [key, entry] as [string, string])
-            : [[key, value] as [string, string]],
-      ),
-    })
-
-    const respond = url.pathname.startsWith('/api/')
-      ? serveApi(request, url.pathname)
-      : Promise.resolve(
-          serveStatic(url.pathname) ??
-            Response.json(
-              { hint: 'build the app first: pnpm -C demo/app install && pnpm -C demo/app build' },
-              { status: 404 },
-            ),
-        )
-
-    respond
-      .then((response) => NodeListener.sendResponse(res, response))
-      .catch((error) => {
-        console.error(error)
-        res.writeHead(500, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'internal error' }))
-      })
-  })
-  .listen(port, () => {
-    console.log(`nearintents demo server on http://localhost:${port}`)
-    console.log('  GET /api/insight — 0.10 USDC out, pay from Arbitrum')
-    console.log('  GET /api/report  — 6 USDC out, pay from native BTC')
-  })
+// mppx's adapter converts the Node request inside a try/catch: a request it
+// cannot convert, or a handler that throws, is answered instead of ending the
+// process (and, with it, the in-memory store).
+http.createServer(NodeRequest.toNodeListener(serve)).listen(port, () => {
+  console.log(`nearintents demo server on http://localhost:${port}`)
+  console.log('  GET /api/insight — 0.10 USDC out, pay from Arbitrum')
+  console.log('  GET /api/report  — 6 USDC out, pay from native BTC')
+})

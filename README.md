@@ -167,21 +167,21 @@ See the spec's Trust Model section.
 the page: unlock a paid endpoint with an injected EVM wallet on Arbitrum, or
 from any Bitcoin wallet by pasting the deposit txid. `pnpm demo:server` +
 `pnpm demo:app` (dev), or `pnpm demo:build && pnpm demo:server` (same-origin
-production shape; the root [`Dockerfile`](Dockerfile) packages it).
+production shape).
 
 ## Examples
 
-[`examples/server.ts`](examples/server.ts) is a two-route merchant (Arbitrum
-USDC origin with a 5-minute window, native BTC origin with a 45-minute
-window); [`examples/client.ts`](examples/client.ts) prints the decoded
-challenge and pays it, or leaves without paying when it is given no key and no
-hash.
+[`examples/client.ts`](examples/client.ts) is a command-line payer for the
+demo server ([`demo/server`](demo/server/index.ts)), whose `/api/insight` is
+paid from Arbitrum USDC with a 5-minute window and `/api/report` from native
+BTC with a 45-minute window. It prints the decoded challenge and pays it, or
+leaves without paying when it is given no key and no hash.
 
 ```sh
 cp .env.example .env            # the secret key and merchant addresses are required
-pnpm example:server             # http://localhost:8402
-pnpm example:client             # shows what /premium asks for, then asks for a hash
-pnpm example:client http://localhost:8402/premium-btc
+pnpm demo:server                # http://localhost:8402
+pnpm example:client             # shows what /api/insight asks for, then asks for a hash
+pnpm example:client http://localhost:8402/api/report
 ```
 
 To execute a real payment (real funds!): set `PRIVATE_KEY` to a funded
@@ -271,7 +271,11 @@ invocation, then polls a separately funded deposit in a second invocation.
   so that the server, not the proxy, ends the request: a response the proxy
   cuts off after the deposit settled is lost, and the credential is then
   refused. The default fits under the common 30-second limit (Heroku, AWS API
-  Gateway); lower it where the limit is shorter. A request for a deposit that
+  Gateway); lower it where the limit is shorter. Where a route's swap usually
+  takes longer than the hold (the Arbitrum example settles in 30 to 40
+  seconds), a 504 before the 200 is the ordinary path; if the platform in
+  front allows longer requests, raise `settlementTimeout` above the usual swap
+  time and most payments take one round trip. A request for a deposit that
   another request is already settling also answers 504.
 - **Refused credentials.** A credential whose challenge is forged, was issued
   for other terms or another realm, is settled, or is past its redemption
@@ -286,7 +290,10 @@ invocation, then polls a separately funded deposit in a second invocation.
   delivered again: the deposit is settled, and the same credential is then
   refused (the receipt is not stored, because serving it again would replay
   the resource). A real deposit that 1Click never lists among the observed
-  transactions cannot be redeemed.
+  transactions cannot be redeemed. Origins that need a deposit memo (Stellar)
+  and XRP are not supported, and origins that 1Click bridges through HOT have
+  not been verified. A credential's `source` is whatever the client states:
+  the server does not verify it.
 - **Upgrading from 0.5.x.** Challenges issued by 0.5.x carry no
   `depositDeadline` and are refused; deploy when no payment is in flight.
   `expiresWindow` and `storeKeyPrefix` are gone, `store` and `amountOut` are
@@ -331,9 +338,8 @@ by the request that settles it, and carries `swapped`: on a `SUCCESS` with
 receipt is issued. `credential.refused` says why an echoed challenge was not
 accepted (`signature`, `realm`, `terms`, `deadline`, `settled`).
 `quote.minted` reports the 1Click asset ids the configured assets resolved to.
-The
-example and demo servers wire `onEvent` to the console, so `pnpm
-example:server` shows each payment progressing live. Everything the events
+The demo server wires `onEvent` to the console, so `pnpm demo:server` shows
+each payment progressing live. Everything the events
 carry (deposit addresses, tx hashes) is public on-chain data.
 
 ## Advanced: the settlement core
@@ -414,11 +420,10 @@ Tests are **mock-only** (in-process mock 1Click server in
 [`test/OneClickMock.ts`](test/OneClickMock.ts)); the suite never calls live
 1Click.
 
-Note: `mppx` **0.8.6 or later** is required — it ships the upstream
-receipt-extensibility fix ([wevm/mppx#612](https://github.com/wevm/mppx/pull/612))
-that lets the method-specific receipt fields (`challengeId`, `originTxHash`,
-`destinationNetwork`) survive the `Payment-Receipt` codec; earlier releases
-strip them. mppx is an exact-pinned peer dependency while it is pre-1.0.
+Note: this package requires **mppx 0.22.10 exactly**. mppx is a peer
+dependency pinned to one version while it is pre-1.0, because its patch
+releases have changed behaviour this method relies on; a newer mppx needs a
+release of this package that names it.
 
 ### Releasing
 
