@@ -28,7 +28,7 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
 - `src/Errors.ts` — method-specific MPP problem types (`settlement-failed`)
 - `src/internal/OneClick.ts` — 1Click settlement core (quote/depositSubmit/status/poll, CAIP-19 ↔ 1Click asset mapping, terminal/error mapping)
 - `src/server/Charge.ts` — server `charge()`, stateless at issue time: `mint()` (one wet quote per credential-less request, nothing stored), `redeemable()` (authenticates an echoed challenge: HMAC, realm, route terms, deposit-deadline bound, not settled), route-static stableBinding, verify (in-flight claim per deposit address → status-observation deposit confirmation → poll to terminal → atomic settled marker → extended receipt / mapped problem)
-- `src/client/Charge.ts` — client `charge()`: schema + expires + policy assertions, hash credential, built-in EVM broadcast (`walletClient`), `sendDeposit` for non-EVM origins; `resume()`: a fetch wrapper that presents the same credential again while the server answers 5xx
+- `src/client/Charge.ts` — client `charge()`: schema + expires + policy assertions, hash credential, built-in EVM broadcast (`walletClient`), `sendDeposit` for non-EVM origins; `resume()`: a fetch wrapper that presents the same credential again while the server answers 5xx, and the same hash on a challenge re-issued after `payment-expired`
 - `test/` — mock 1Click server (`OneClickMock.ts`), wire-vector fixtures, e2e
 - `examples/` — two-origin merchant server (`server.ts`: Arbitrum 5-min + BTC 45-min windows, rolling expires via per-request route creation) and paying client (`client.ts`: prints the challenge, then pays it with `PRIVATE_KEY` via viem or with a deposit hash typed into the same run); run with `pnpm example:server` / `example:client` (env in `.env`)
 - `demo/` — browser storefront: `demo/server` (paid modules + static serving; the deployable reference endpoint, see root `Dockerfile`) and `demo/app` (Vite React **workspace package** — declared in `pnpm-workspace.yaml` — running the real client in-browser: injected-wallet EVM path + manual-hash path). `pnpm demo:server` / `demo:app` / `demo:build`. Note: pnpm's default 24h release-age gate excludes `mppx` (`minimumReleaseAgeExclude`) because we adopt its releases same-day.
@@ -41,7 +41,11 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    `destinationNetwork`) survive parse/serialize. 0.8.5 and earlier strip
    them. (History: this repo carried `patches/mppx@0.8.5.patch` until 0.8.6
    shipped on 2026-07-07.) mppx is an exact-pinned peer dep (pre-1.0 churn);
-   bump devDependency and peerDependency together.
+   bump devDependency and peerDependency together. A move to a new mppx minor
+   has always been a minor release here; a bump within one is a patch. The pin
+   is 0.22.10. mppx 0.23 is not adopted: since 0.22.23 it deprecates the
+   `verify` server hook (use `validate` + `broadcast`) and marks
+   `stableBinding` internal to its own methods; both still work in 0.23.5.
 2. **Challenge `expires` is route-static in mppx** (computed before the
    `request` hook runs; the hook cannot set it, and on a credential request it
    is handed the *echoed* `expires`). So every credential-less request mints
@@ -104,7 +108,16 @@ cite it. The dev plan is `DEVPLAN-nearintents-mpp-sdk-v1.md` at the repo root.
    clients stop there and the caller's next request gets a fresh quote.
    Covered by the client-fetch-loop tests. After a 503/504 the client must
    present the SAME credential again (`resume()`); a new `mppx.fetch()` is a
-   new purchase at a new address. mppx ≥ 0.22.4 can rebuild the retry challenge
+   new purchase at a new address. After `payment-expired`, mppx's client
+   (≥ 0.23.5) only resends the same credential, and only when the same
+   challenge is offered again, so it no longer follows the challenge this
+   server re-issues under a new `expires`. `resume()` follows it instead: for
+   this method, the same deposit address and memo, an unexpired challenge, at
+   most ten times. That presents a deposit and pays nothing, and it keeps an
+   mppx `Budget` from authorizing the same deposit twice (on the pinned mppx,
+   the client's own loop follows the re-issue and a tight budget refuses it).
+   Do not claim support for an mppx version the peer pin does not name.
+   mppx ≥ 0.22.4 can rebuild the retry challenge
    after a failed `verify` (`rebuildChallengeOnFailure` on `Method.toServer`,
    which re-runs the `request` hook with a `null` credential). This method does
    not set it, on purpose: it would mint and advertise a new address after

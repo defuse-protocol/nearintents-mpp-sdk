@@ -1205,6 +1205,10 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
     expect(receipt.originTxHash).toBe(sent.get('b')?.[0])
   })
 
+  // resume() takes the challenge the server re-issued for the same deposit and
+  // presents the hash on it. The `mppx-latest` CI job depends on that: from
+  // 0.23.5, which this package does not support yet, mppx's client stops at
+  // payment-expired instead of following the challenge itself.
   test('a deposit made in time but presented after expires is redeemed in the same fetch, without a second payment', async () => {
     const { mppx } = await setup()
     // Rolling 300 ms expires (a route is created per request, as in the examples).
@@ -1217,12 +1221,42 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
         problems.push(((await response.clone().json()) as { type: string }).type.split('/').pop()!)
       return response
     }) as typeof globalThis.fetch
-    const { client, deposits } = payingClient(fetch, 400) // confirmation outlasts expires
+    const { client, deposits } = payingClient(resume(fetch), 400) // confirmation outlasts expires
 
     const response = await client.fetch(URL_)
     expect(problems).toEqual(['payment-required', 'payment-expired'])
     expect(response.status).toBe(200)
     expect(deposits).toHaveLength(1)
+    expect(quotesMinted()).toBe(1)
+  })
+
+  // The ordinary case on a slow origin: the deposit takes longer to settle than `expires`.
+  test('a challenge that expires while its deposit settles: 504, payment-expired, then the receipt for the same deposit', async () => {
+    const { mppx } = await setup({ settlementTimeout: 0.1, pollInterval: 10 })
+    mock.script({ statuses: ['PROCESSING'] })
+    // Rolling 500 ms expires: the first presentation is in time, the next one is not.
+    const handler = ((request: Request) =>
+      mppx.charge({ expires: new Date(Date.now() + 500).toISOString() })(request)) as Handler
+    const answers: string[] = []
+    const observing = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await serverFetch(handler)(input, init)
+      const problem =
+        response.status === 402
+          ? ((await response.clone().json()) as { type: string }).type.split('/').pop()
+          : undefined
+      answers.push(problem ?? String(response.status))
+      // The swap completes while the client holds a credential that has expired.
+      if (problem === 'payment-expired') mock.setStatuses(DEPOSIT_1, ['SUCCESS'])
+      if (response.status !== 504) return response
+      const headers = new Headers(response.headers)
+      headers.delete('retry-after') // the wrapper would wait the 5 seconds it asks for
+      return new Response(response.body, { status: 504, headers })
+    }) as typeof globalThis.fetch
+    const { client, deposits } = payingClient(resume(observing, { delayMs: 600 }))
+
+    expect((await client.fetch(URL_)).status).toBe(200)
+    expect(answers).toEqual(['payment-required', '504', 'payment-expired', '200'])
+    expect(deposits).toEqual([DEPOSIT_1])
     expect(quotesMinted()).toBe(1)
   })
 
@@ -1266,6 +1300,36 @@ describe("mppx's client fetch loop never pays a deposit address twice", () => {
     const budgeted = client(budget)
     await expect(budgeted.mppx.fetch(URL_)).rejects.toThrow()
     expect(budgeted.deposits).toHaveLength(1)
+    expect(budget.spent().amount).toBe(1_010_000n)
+  })
+
+  // Left to itself, mppx's fetch loop builds a second credential for the re-issued
+  // challenge and so authorizes the same deposit twice. resume() presents below it.
+  test('with resume(), a deposit redeemed after expires is counted once against an mppx Budget', async () => {
+    const { mppx } = await setup()
+    // Rolling 300 ms expires; the deposit takes 400 ms to confirm.
+    const handler = ((request: Request) =>
+      mppx.charge({ expires: new Date(Date.now() + 300).toISOString() })(request)) as Handler
+    const budget = Budget.create({
+      total: { network: 'nearintents', asset: ARB_USDC, amount: 1_500_000n },
+    })
+    const client = ClientMppx.create({
+      polyfill: false,
+      fetch: resume(serverFetch(handler)),
+      authorize: budget,
+      methods: [
+        clientCharge({
+          policy: { maxAmountIn: { [ARB_USDC]: '2000000' } },
+          sendDeposit: async ({ request }) => {
+            mock.deposit(request.recipient, HASH)
+            await new Promise((resolve) => setTimeout(resolve, 400))
+            return HASH
+          },
+        }),
+      ],
+    })
+
+    expect((await client.fetch(URL_)).status).toBe(200)
     expect(budget.spent().amount).toBe(1_010_000n)
   })
 
