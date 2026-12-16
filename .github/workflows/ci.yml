@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
 # defuse-protocol org policy: every action MUST be pinned to a full-length
 # commit SHA (tag refs are rejected at "Set up job"). Keep the `# vN` comments
 # — Dependabot uses them to propose SHA updates. pnpm comes from corepack +
@@ -26,6 +30,9 @@ jobs:
       - run: pnpm test
       # Declaration emit catches errors `check:types` (--noEmit) cannot.
       - run: pnpm build
+      # The demo app imports the client source under its own compiler options
+      # and is outside the root tsconfig: this is the only place it is compiled.
+      - run: pnpm -C demo/app build
 
   # Early warning for mppx pre-1.0 churn: run the suite against mppx@latest.
   # Allowed to fail — breakage here means "prepare a compat release", not "block CI".

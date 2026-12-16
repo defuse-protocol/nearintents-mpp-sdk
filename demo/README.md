@@ -44,6 +44,8 @@ before any wallet interaction.
 
 ## Deploy
 
-The repo-root [`Dockerfile`](../Dockerfile) builds the app and runs this
-server as a single container (the M4 reference endpoint). Supply the env vars
-above at runtime.
+Hosting this is out of scope for now, and no container image is provided.
+Before it serves anyone else: put a rate limiter in front (every request
+without a credential costs one 1Click quote) and replace `Store.memory()` with
+a durable store shared by every instance. A restart of the in-memory server
+loses the record of what was settled.

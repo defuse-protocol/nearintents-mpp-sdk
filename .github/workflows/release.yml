@@ -95,6 +95,9 @@ jobs:
           fi
           # npm auth presence shim: no credential — npm falls through to OIDC.
           [ -f "$HOME/.npmrc" ] || echo "registry=https://registry.npmjs.org/" > "$HOME/.npmrc"
+          # The gate before publishing: CI runs beside this workflow, not before
+          # it, and the bot's version pull request gets no CI run of its own.
+          pnpm check
           pnpm release
           tag="$name@$version"
           git push origin "refs/tags/$tag" \
